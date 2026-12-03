@@ -480,6 +480,8 @@ pub enum Card {
     /// The Focus card (protocol 16): Pomodoro blocks and busy, its timer
     /// kept on the Nest (focus.rs).
     Focus(FocusCard),
+    /// A fan (protocol 19): the ring sets its speed, where it has one.
+    Fan(FanCard),
     /// A kind from a newer Fledge: left out rather than failing the rest.
     #[serde(other)]
     Unknown,
@@ -645,6 +647,91 @@ impl CoverCard {
 
     pub fn position_ring(&self) -> Ring {
         Ring { ends: self.position_ends().map(i32::from), whole: [0, 100], push: self.position_push }
+    }
+}
+
+/// A fan. `speeds` empty and `speedable`: the ring is a percentage.
+/// `speeds` set: each click jumps one stop. Not speedable: on or off only.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct FanCard {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub on: bool,
+    #[serde(default)]
+    pub speedable: bool,
+    /// Percent, null while off.
+    #[serde(default)]
+    pub percentage: Option<u8>,
+    /// The stops a stepped fan jumps, each its percentage and its word.
+    #[serde(default)]
+    pub speeds: Vec<FanSpeed>,
+    /// Where its ring stops (1 to 100).
+    #[serde(default)]
+    pub percentage_limits: Option<[u8; 2]>,
+    #[serde(default)]
+    pub percentage_push: [bool; 2],
+    /// Some when it can be reversed: the way, or None if it hasn't said.
+    /// A present null is a way it hasn't said; a missing field means it can't.
+    #[serde(default, deserialize_with = "present_option")]
+    pub direction: Option<Option<String>>,
+    /// Some when it oscillates.
+    #[serde(default)]
+    pub oscillating: Option<bool>,
+    #[serde(default)]
+    pub presets: Vec<String>,
+    #[serde(default)]
+    pub preset: Option<String>,
+}
+
+/// A present value, even null, is Some; a missing field stays the default None.
+fn present_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::deserialize(deserializer)?))
+}
+
+/// One stop of a stepped fan.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct FanSpeed {
+    pub value: u8,
+    #[serde(default)]
+    pub label: String,
+}
+
+impl FanCard {
+    /// Its ring's ends, percent. The whole range starts at 1: 0 is off.
+    pub fn percentage_ends(&self) -> [u8; 2] {
+        ends(self.percentage_limits, [1, 100])
+    }
+
+    pub fn percentage_ring(&self) -> Ring {
+        Ring { ends: self.percentage_ends().map(i32::from), whole: [1, 100], push: self.percentage_push }
+    }
+
+    /// The stops it jumps, low to high, off left out.
+    pub fn stops(&self) -> Vec<u8> {
+        let mut stops: Vec<u8> = self.speeds.iter().map(|s| s.value).filter(|v| *v >= 1).collect();
+        stops.sort_unstable();
+        stops.dedup();
+        stops
+    }
+
+    /// Which stop `value` falls in.
+    pub fn stop_index(&self, value: u8) -> usize {
+        let stops = self.stops();
+        stops.iter().position(|s| value <= *s).unwrap_or(stops.len().saturating_sub(1))
+    }
+
+    /// The word of the stop `value` falls in (`low`, or `1`).
+    pub fn word(&self, value: u8) -> Option<&str> {
+        let at = *self.stops().get(self.stop_index(value))?;
+        self.speeds.iter().find(|s| s.value == at).map(|s| s.label.as_str())
     }
 }
 
@@ -1643,6 +1730,14 @@ pub enum Command {
     Position(String, u8),
     Open(String),
     Close(String),
+    /// A fan's speed, percent.
+    Percentage(String, u8),
+    /// A fan's direction, forward or reverse.
+    Direction(String, String),
+    /// A fan oscillating or not.
+    Oscillate(String, bool),
+    /// A fan's preset, by its own name.
+    Preset(String, String),
     /// An alarm armed to a mode (home, away, ...), with its code if it
     /// wants one; `force`, with a door or window open.
     AlarmArm { id: String, mode: String, code: Option<Code>, force: bool },
@@ -1676,6 +1771,10 @@ impl Command {
             Command::Position(id, p) => json!({"id": id, "action": "position", "value": p}),
             Command::Open(id) => json!({"id": id, "action": "open"}),
             Command::Close(id) => json!({"id": id, "action": "close"}),
+            Command::Percentage(id, p) => json!({"id": id, "action": "percentage", "value": p}),
+            Command::Direction(id, way) => json!({"id": id, "action": "direction", "option": way}),
+            Command::Oscillate(id, on) => json!({"id": id, "action": "oscillate", "option": if *on { "on" } else { "off" }}),
+            Command::Preset(id, name) => json!({"id": id, "action": "preset", "option": name}),
             Command::AlarmArm { id, mode, code, force } => {
                 let mut out = json!({"id": id, "action": "arm", "mode": mode, "force": force});
                 if let Some(code) = code {
@@ -1814,6 +1913,29 @@ mod tests {
         assert_eq!((wake(r#""thermostat""#), wake("0"), wake("5"), wake(r#""chooser""#)),
                    (Wake::Thermostat, Wake::Card(0), Wake::Chooser, Wake::Chooser));
         assert!(Cards::parse(b"{").is_err());
+    }
+
+    #[test]
+    fn a_fan_card_parses_and_an_unknown_kind_is_dropped() {
+        let cards = Cards::parse(br#"{"cards":[
+            {"kind":"fan","id":"fan.bath","name":"Bath","icon":"mdi:fan","on":false,"speedable":false},
+            {"kind":"fan","id":"fan.dc","name":"DC","on":true,"speedable":true,"percentage":40},
+            {"kind":"later","id":"nope"},
+            {"kind":"fan","id":"fan.ac","name":"AC","on":true,"speedable":true,"percentage":66,
+             "speeds":[{"value":33,"label":"low"},{"value":66,"label":"medium"},{"value":100,"label":"high"}],
+             "direction":null,"oscillating":false,"presets":["sleep","breeze"],"preset":"breeze",
+             "percentage_limits":[40,90]}]}"#).unwrap();
+        assert_eq!(cards.cards.len(), 3, "an unknown kind is dropped");
+        let Card::Fan(off) = &cards.cards[0] else { panic!() };
+        assert!(!off.on && !off.speedable && off.percentage.is_none() && off.direction.is_none() && off.stops().is_empty());
+        let Card::Fan(dc) = &cards.cards[1] else { panic!() };
+        assert!(dc.speedable && dc.speeds.is_empty() && dc.percentage == Some(40));
+        assert_eq!(dc.percentage_ring().whole, [1, 100]);
+        let Card::Fan(ac) = &cards.cards[2] else { panic!() };
+        assert_eq!((ac.stops(), ac.word(33), ac.word(34), ac.word(67)), (vec![33, 66, 100], Some("low"), Some("medium"), Some("high")));
+        assert_eq!(locale::named("fan", ac.word(66).unwrap()), Some("Medium"));
+        assert_eq!(ac.direction, Some(None), "it reverses, and hasn't said which way");
+        assert_eq!((ac.oscillating, ac.preset.as_deref(), ac.percentage_ends()), (Some(false), Some("breeze"), [40, 90]));
     }
 
     #[test]

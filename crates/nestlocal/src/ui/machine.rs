@@ -88,13 +88,14 @@ pub const CLIMATE_STEP: i32 = 90;
 pub const CLIMATE_CLICK: i32 = CLIMATE_STEP / 2;
 
 /// Whether `card` shows the device `id`: a light (or group member), a
-/// player, a climate or a blind.
+/// player, a climate, a blind or a fan.
 fn holds(card: &Card, id: &str) -> bool {
     match card {
         Card::Lights(c) => c.lights.iter().chain(c.members.iter()).any(|l| l.id == id),
         Card::Media(c) => c.id == id,
         Card::Climate(c) => c.id == id,
         Card::Cover(c) => c.id == id,
+        Card::Fan(c) => c.id == id,
         _ => false,
     }
 }
@@ -109,6 +110,8 @@ enum Aspect {
     Volume,
     Target,
     Position,
+    /// A fan's speed: 0 off, else its percentage.
+    Percentage,
 }
 
 impl Aspect {
@@ -124,6 +127,7 @@ impl Aspect {
             Command::Volume(id, v) => (id, Aspect::Volume, Some(f64::from(*v))),
             Command::Temperature(id, v) => (id, Aspect::Target, Some(*v)),
             Command::Position(id, v) => (id, Aspect::Position, Some(f64::from(*v))),
+            Command::Percentage(id, v) => (id, Aspect::Percentage, Some(f64::from(*v))),
             _ => return None,
         })
     }
@@ -152,6 +156,7 @@ impl Aspect {
             (Aspect::Volume, Card::Media(c)) if c.id == id => c.volume.map(f64::from),
             (Aspect::Target, Card::Climate(c)) if c.id == id => c.target,
             (Aspect::Position, Card::Cover(c)) if c.id == id => c.position.map(f64::from),
+            (Aspect::Percentage, Card::Fan(c)) if c.id == id => Some(if c.on { f64::from(c.percentage.unwrap_or(0)) } else { 0.0 }),
             _ => None,
         })
     }
@@ -374,6 +379,12 @@ pub enum Action {
     /// A cover opened or closed whole.
     Open,
     Close,
+    /// A fan's direction, flipped.
+    Direction,
+    /// A fan's oscillation, flipped.
+    Oscillate,
+    /// A fan's presets: a list to choose from.
+    Presets,
     /// The thermostat's own, beyond what every thermostat card's menu has:
     /// Nest's own dial (its schedule, its menus). (Its hot water boost is a
     /// list, as a climate's are: Choose(HotWater).)
@@ -446,6 +457,11 @@ pub enum Mode {
     Sources { slot: usize, selected: usize },
     /// A cover, the ring setting how open (percent).
     CoverSet { slot: usize, value: u8 },
+    /// A fan, the ring setting its speed (percent) where it has one.
+    /// `value` 0: off, or on at a speed Home Assistant hasn't given yet.
+    FanSet { slot: usize, on: bool, value: u8 },
+    /// A fan's presets, its Back row after them.
+    FanList { slot: usize, selected: usize },
     /// The time, the weather and what's on, as someone comes near; a touch
     /// shows what waking does.
     Glance,
@@ -500,7 +516,8 @@ impl Mode {
             Mode::LightList { slot, .. } | Mode::LightDim { slot, .. } | Mode::LightWarmth { slot, .. }
             | Mode::LightHue { slot, .. } | Mode::Camera { slot }
             | Mode::Volume { slot, .. } | Mode::OptionList { slot, .. } | Mode::Members { slot, .. } | Mode::Sources { slot, .. }
-            | Mode::CoverSet { slot, .. } | Mode::ActionView { slot } | Mode::FaceView { slot } | Mode::AlarmView { slot } | Mode::AlarmPad { slot, .. }
+            | Mode::CoverSet { slot, .. } | Mode::FanSet { slot, .. } | Mode::FanList { slot, .. }
+            | Mode::ActionView { slot } | Mode::FaceView { slot } | Mode::AlarmView { slot } | Mode::AlarmPad { slot, .. }
             | Mode::AlarmModes { slot, .. } | Mode::FocusView { slot }
             | Mode::AlarmOpen { slot, .. } => Some(Slot::Card(*slot)),
             Mode::Dial { of, .. } | Mode::DialList { of, .. } | Mode::Prompt { of, .. } => Some(of.slot()),
@@ -951,6 +968,7 @@ impl Machine {
             Mode::Camera { slot } => matches!(cards.cards.get(*slot), Some(Card::Camera(_))),
             Mode::OptionList { slot, .. } => matches!(cards.cards.get(*slot), Some(Card::Options(_))),
             Mode::CoverSet { slot, .. } => matches!(cards.cards.get(*slot), Some(Card::Cover(_))),
+            Mode::FanSet { slot, .. } | Mode::FanList { slot, .. } => matches!(cards.cards.get(*slot), Some(Card::Fan(_))),
             Mode::AlarmView { slot } | Mode::AlarmPad { slot, .. } | Mode::AlarmOpen { slot, .. } => {
                 matches!(cards.cards.get(*slot), Some(Card::Alarm(_)))
             }
@@ -1314,7 +1332,7 @@ impl Machine {
                     Mode::Home | Mode::Chooser(_) => CARD_STEP,
                     Mode::Menu { .. } => MENU_STEP,
                     Mode::LightList { .. } | Mode::OptionList { .. } | Mode::DialList { .. } | Mode::Members { .. }
-                    | Mode::Sources { .. } | Mode::Settings { .. } | Mode::ThemePick { .. } | Mode::Prompt { .. }
+                    | Mode::Sources { .. } | Mode::FanList { .. } | Mode::Settings { .. } | Mode::ThemePick { .. } | Mode::Prompt { .. }
                     | Mode::AlarmPad { .. } | Mode::AlarmModes { .. } | Mode::FocusView { .. } => ROW_STEP,
                     Mode::Dial { .. } | Mode::SettingSet { .. } => CLIMATE_STEP,
                     _ => VALUE_STEP,
@@ -1593,6 +1611,10 @@ impl Machine {
                     return;
                 }
             }
+            Mode::FanSet { slot, on, value } => {
+                self.turn_fan(slot, on, value, steps, out);
+                return;
+            }
             Mode::LightHue { value, .. } if (steps < 0 && value == 0) || (steps > 0 && value >= HUE_MAX) => return,
             // A code pad stops at either end; locked, or waiting, it doesn't turn.
             Mode::AlarmPad { slot, at, .. } => {
@@ -1694,6 +1716,13 @@ impl Machine {
                     self.mode = Mode::Sources { slot, selected };
                 }
             }
+            Mode::FanList { slot, selected } => {
+                if let Some(Card::Fan(card)) = self.card(slot) {
+                    let selected = (selected as i32 + steps).clamp(0, card.presets.len() as i32) as usize;
+                    self.mode = Mode::FanList { slot, selected };
+                }
+            }
+            Mode::FanSet { .. } => {}
             Mode::CoverSet { slot, value } => {
                 if let Some(Card::Cover(card)) = self.card(slot) {
                     if card.positionable {
@@ -1780,6 +1809,7 @@ impl Machine {
                         let open = if card.state == "open" { 100 } else { 0 };
                         Mode::CoverSet { slot, value: card.position.unwrap_or(open) }
                     }
+                    Some(Card::Fan(card)) => Mode::FanSet { slot, on: card.on, value: card.percentage.unwrap_or(0) },
                     Some(Card::Alarm(_)) => Mode::AlarmView { slot },
                     // A glance face: full screen, to look at.
                     Some(Card::Face(_)) => Mode::FaceView { slot },
@@ -1915,6 +1945,32 @@ impl Machine {
             }
             view @ Mode::CoverSet { .. } => {
                 self.mode = Mode::Menu { view: Box::new(view), actions: vec![Action::Back, Action::Open, Action::Close], selected: 0 };
+            }
+            view @ Mode::FanSet { slot, on, .. } => {
+                let mut actions = vec![Action::Back, Action::Switch(!on)];
+                if let Some(Card::Fan(card)) = self.card(slot) {
+                    if card.direction.is_some() {
+                        actions.push(Action::Direction);
+                    }
+                    if card.oscillating.is_some() {
+                        actions.push(Action::Oscillate);
+                    }
+                    if !card.presets.is_empty() {
+                        actions.push(Action::Presets);
+                    }
+                }
+                self.mode = Mode::Menu { view: Box::new(view), actions, selected: 0 };
+            }
+            Mode::FanList { slot, selected } => {
+                if let Some(Card::Fan(card)) = self.cards.cards.get_mut(slot) {
+                    if let Some(preset) = card.presets.get(selected).cloned() {
+                        if card.preset.as_deref() != Some(preset.as_str()) {
+                            out.push(Effect::Send(Command::Preset(card.id.clone(), preset.clone())));
+                            card.preset = Some(preset);
+                        }
+                    }
+                }
+                self.mode = self.fan_set(slot);
             }
             Mode::Menu { view, actions, selected } => self.act(*view, actions[selected], out),
             Mode::AlarmView { slot } => self.alarm_press(slot, out),
@@ -2080,6 +2136,165 @@ impl Machine {
         self.go(Mode::Native, out);
         self.settings_open = true;
         out.push(Effect::OpenNestSettings);
+    }
+
+    /// The fan's screen, as the card has it now.
+    fn fan_set(&self, slot: usize) -> Mode {
+        match self.card(slot) {
+            Some(Card::Fan(card)) => Mode::FanSet { slot, on: card.on, value: card.percentage.unwrap_or(0) },
+            _ => self.mode.clone(),
+        }
+    }
+
+    /// The ring turning a fan's speed. A click is a percent, or one stop.
+    /// Past the bottom turns it off; from off, the first click is the
+    /// lowest percent or the first stop. Not speedable: the ring does nothing.
+    fn turn_fan(&mut self, slot: usize, on: bool, value: u8, steps: i32, out: &mut Vec<Effect>) {
+        let (speedable, stops) = match self.card(slot) {
+            Some(Card::Fan(card)) => (card.speedable, card.stops()),
+            _ => return,
+        };
+        if !speedable {
+            return;
+        }
+        if stops.is_empty() {
+            self.turn_fan_percent(slot, on, value, steps, out);
+        } else {
+            self.turn_fan_stops(slot, on, value, steps, &stops, out);
+        }
+    }
+
+    /// A continuous fan: one percent a click.
+    fn turn_fan_percent(&mut self, slot: usize, on: bool, value: u8, steps: i32, out: &mut Vec<Effect>) {
+        let (ring, id) = match self.card(slot) {
+            Some(Card::Fan(card)) => (card.percentage_ring(), card.id.clone()),
+            _ => return,
+        };
+        if !on && steps < 0 {
+            return;
+        }
+        let low = if ring.pushes(-1) { ring.whole[0] } else { ring.ends[0] };
+        let start = if on { value as i32 } else { 0 };
+        let passing = on && steps < 0 && start + steps < low;
+        if passing && start <= low {
+            self.fan_below(slot, out);
+            return;
+        }
+        if !passing && stepped(start, steps, &ring) == Step::Stop {
+            return;
+        }
+        out.push(Effect::Click);
+        let next = if on { self.ring_turn(start, steps, ring) } else { Some(steps.clamp(ring.ends[0], ring.ends[1])) };
+        let value = next.unwrap_or(start.max(low)) as u8;
+        // Landing on the bottom holds a moment, so a spin stops there.
+        self.floor = (steps < 0 && value as i32 == low).then_some((slot, 0, self.last_input));
+        if next.is_some() || self.push.is_none() {
+            self.pending = Some(Command::Percentage(id, value));
+        }
+        self.fan_show(slot, true, value);
+    }
+
+    /// A stepped fan: a click is the next stop, or the one before.
+    fn turn_fan_stops(&mut self, slot: usize, on: bool, value: u8, steps: i32, stops: &[u8], out: &mut Vec<Effect>) {
+        let id = match self.card(slot) {
+            Some(Card::Fan(card)) => card.id.clone(),
+            _ => return,
+        };
+        if stops.is_empty() || !on && steps < 0 {
+            return;
+        }
+        if !on {
+            let index = (steps as usize).saturating_sub(1).min(stops.len() - 1);
+            out.push(Effect::Click);
+            self.floor = None;
+            self.pending = Some(Command::Percentage(id, stops[index]));
+            self.fan_show(slot, true, stops[index]);
+            return;
+        }
+        let index = stops.iter().position(|stop| value <= *stop).unwrap_or(stops.len() - 1);
+        let dest = index as i32 + steps;
+        if dest < 0 && index == 0 {
+            self.fan_below(slot, out);
+            return;
+        }
+        // A spin down past the bottom lands on the lowest stop.
+        let dest = (dest.max(0) as usize).min(stops.len() - 1);
+        if dest == index {
+            return;
+        }
+        self.floor = (steps < 0 && dest == 0).then_some((slot, 0, self.last_input));
+        out.push(Effect::Click);
+        self.pending = Some(Command::Percentage(id, stops[dest]));
+        self.fan_show(slot, true, stops[dest]);
+    }
+
+    /// Already at the bottom. The click that just arrived holds, so a spin
+    /// stops; a fresh click turns the fan off.
+    fn fan_below(&mut self, slot: usize, out: &mut Vec<Effect>) {
+        if self.floor.is_some_and(|(s, _, at)| s == slot && self.last_input.duration_since(at) < DETENT) {
+            return;
+        }
+        self.floor = None;
+        self.pending = None;
+        out.push(Effect::ClickLow);
+        self.fan_switch(slot, false, out);
+    }
+
+    /// Shows a fan at `value`, on, until Home Assistant says.
+    fn fan_show(&mut self, slot: usize, on: bool, value: u8) {
+        if let Some(Card::Fan(card)) = self.cards.cards.get_mut(slot) {
+            card.on = on;
+            card.percentage = on.then_some(value).filter(|v| *v > 0);
+        }
+        self.mode = Mode::FanSet { slot, on, value };
+        self.dirty = true;
+    }
+
+    /// Turns a fan on or off. On comes back at its last speed, which Home
+    /// Assistant sends; until then the screen says On.
+    fn fan_switch(&mut self, slot: usize, on: bool, out: &mut Vec<Effect>) {
+        self.pending = None;
+        let id = match self.cards.cards.get_mut(slot) {
+            Some(Card::Fan(card)) => {
+                card.on = on;
+                if !on {
+                    card.percentage = None;
+                }
+                card.id.clone()
+            }
+            _ => return,
+        };
+        self.mode = Mode::FanSet { slot, on, value: 0 };
+        out.push(Effect::Send(if on { Command::On(id) } else { Command::Off(id) }));
+        self.dirty = true;
+    }
+
+    /// Held, or its menu's on/off: the other way. False if it isn't a fan.
+    fn fan_toggle(&mut self, slot: usize, out: &mut Vec<Effect>) -> bool {
+        let Some(Card::Fan(card)) = self.card(slot) else { return false };
+        let on = !card.on;
+        self.fan_switch(slot, on, out);
+        true
+    }
+
+    /// Direction, the other way. Unknown becomes forward.
+    fn fan_direction(&mut self, slot: usize, out: &mut Vec<Effect>) {
+        let Some(Card::Fan(card)) = self.cards.cards.get_mut(slot) else { return };
+        let next = match card.direction.as_ref().and_then(|way| way.as_deref()) {
+            Some("reverse") => "forward",
+            Some("forward") => "reverse",
+            _ => "forward",
+        };
+        card.direction = Some(Some(next.to_owned()));
+        out.push(Effect::Send(Command::Direction(card.id.clone(), next.to_owned())));
+    }
+
+    /// Oscillation, the other way.
+    fn fan_oscillate(&mut self, slot: usize, out: &mut Vec<Effect>) {
+        let Some(Card::Fan(card)) = self.cards.cards.get_mut(slot) else { return };
+        let next = !card.oscillating.unwrap_or(false);
+        card.oscillating = Some(next);
+        out.push(Effect::Send(Command::Oscillate(card.id.clone(), next)));
     }
 
     /// A ring's value turned: where it goes. None: it stays, pushing on a
@@ -2390,6 +2605,24 @@ impl Machine {
                 self.focus_changed(was, happened, out);
                 self.mode = view;
             }
+            (Action::Switch(on), Mode::FanSet { slot, .. }) => self.fan_switch(slot, on, out),
+            (Action::Direction, view @ Mode::FanSet { slot, .. }) => {
+                self.fan_direction(slot, out);
+                self.mode = view;
+            }
+            (Action::Oscillate, view @ Mode::FanSet { slot, .. }) => {
+                self.fan_oscillate(slot, out);
+                self.mode = view;
+            }
+            (Action::Presets, Mode::FanSet { slot, .. }) => {
+                let selected = match self.card(slot) {
+                    Some(Card::Fan(card)) => {
+                        card.preset.as_ref().and_then(|p| card.presets.iter().position(|o| o == p)).unwrap_or(0)
+                    }
+                    _ => 0,
+                };
+                self.mode = Mode::FanList { slot, selected };
+            }
             (Action::Open | Action::Close, view @ Mode::CoverSet { slot, .. }) => {
                 if let Some(Card::Cover(card)) = self.cards.cards.get_mut(slot) {
                     let (id, open) = (card.id.clone(), action == Action::Open);
@@ -2406,6 +2639,9 @@ impl Machine {
     /// a card's lights, off if any is on) on or off, a media player played
     /// or paused. False if it has no such way (a thermostat, Back).
     fn toggle(&mut self, slot: usize, light: Option<usize>, out: &mut Vec<Effect>) -> bool {
+        if matches!(self.cards.cards.get(slot), Some(Card::Fan(_))) {
+            return self.fan_toggle(slot, out);
+        }
         match self.cards.cards.get_mut(slot) {
             Some(Card::Lights(card)) => {
                 let (lights, on) = match light {
@@ -2476,6 +2712,8 @@ impl Machine {
             Mode::Volume { slot, .. } => self.toggle(slot, None, out),
             // A blind's own screen: held, it opens or closes whole.
             Mode::CoverSet { slot, .. } => self.toggle(slot, None, out),
+            // A fan's own screen: held, it turns on or off.
+            Mode::FanSet { slot, .. } => self.toggle(slot, None, out),
             _ => false,
         };
         if toggled {
@@ -2501,7 +2739,7 @@ impl Machine {
         }
         if matches!(self.mode, Mode::Dial { .. } | Mode::AlarmView { .. }
                     | Mode::Camera { .. } | Mode::OptionList { .. } | Mode::DialList { .. } | Mode::Members { .. }
-                    | Mode::Sources { .. }) {
+                    | Mode::Sources { .. } | Mode::FanList { .. }) {
             // An open card with no main action to hold for: nothing. Its
             // menu's Back (or a press, on a camera) goes back.
             return;
@@ -2614,6 +2852,7 @@ impl Machine {
                 Some(Card::Cover(card)) => Mode::CoverSet { slot, value: card.position.unwrap_or(value) },
                 _ => return,
             },
+            Mode::FanSet { slot, .. } => self.fan_set(slot),
             _ => return,
         };
         if next != self.mode {
@@ -2893,13 +3132,17 @@ impl Machine {
                 && c.payload()["id"] == command.payload()["id"];
             self.expected.retain(|(c, _)| !same(c));
             if matches!(command, Command::On(_) | Command::Off(_)) {
-                // On and off replace each other, and a brightness.
+                // On and off replace each other, and a level (a light's brightness, a fan's speed).
                 let id = command.payload()["id"].clone();
-                self.expected.retain(|(c, _)| !(matches!(c, Command::On(_) | Command::Off(_) | Command::Brightness(..))
-                                                && c.payload()["id"] == id));
+                self.expected.retain(|(c, _)| !(matches!(c, Command::On(_) | Command::Off(_) | Command::Brightness(..)
+                                                         | Command::Percentage(..)) && c.payload()["id"] == id));
+            }
+            if matches!(command, Command::Percentage(..)) {
+                let id = command.payload()["id"].clone();
+                self.expected.retain(|(c, _)| !(matches!(c, Command::On(_) | Command::Off(_)) && c.payload()["id"] == id));
             }
             self.expected.push((command.clone(), now));
-            if let Some((id, aspect, value)) = Aspect::of(command) {
+            if let Some((id, aspect, value)) = self.tracked(command) {
                 if !self.trails.iter().any(|t| t.id == id && t.aspect == aspect) {
                     let before = aspect.read(&self.reported, id);
                     self.trails.push(Trail { id: id.to_owned(), aspect, before, sent: Vec::new(), on: false, caught: false, at: now });
@@ -2916,6 +3159,17 @@ impl Machine {
         }
     }
 
+    /// What a command sets, for the trail that follows Home Assistant's
+    /// report of it. A fan's on and off are its speed (0 off), not a light's.
+    fn tracked<'a>(&self, command: &'a Command) -> Option<(&'a str, Aspect, Option<f64>)> {
+        let fan = |id: &str| self.cards.cards.iter().any(|c| matches!(c, Card::Fan(f) if f.id == id));
+        match command {
+            Command::On(id) if fan(id) => Some((id, Aspect::Percentage, None)),
+            Command::Off(id) if fan(id) => Some((id, Aspect::Percentage, Some(0.0))),
+            _ => Aspect::of(command),
+        }
+    }
+
     /// Puts a value sent onto its card; false for a command that sets none.
     fn apply_sent(&mut self, command: &Command) -> bool {
         fn lights(cards: &mut [Card], id: &str, f: impl Fn(&mut super::model::Light)) {
@@ -2928,6 +3182,15 @@ impl Machine {
             }
         }
         // A face's action switched: shown so on its ring too.
+        fn fan_cards(cards: &mut [Card], id: &str, f: impl Fn(&mut super::model::FanCard)) {
+            for card in cards {
+                if let Card::Fan(card) = card {
+                    if card.id == id {
+                        f(card);
+                    }
+                }
+            }
+        }
         fn faces(cards: &mut [Card], id: &str, on: bool) {
             for card in cards {
                 if let Card::Face(face) = card {
@@ -2942,10 +3205,15 @@ impl Machine {
             Command::On(id) => {
                 lights(cards, id, |l| l.on = true);
                 faces(cards, id, true);
+                fan_cards(cards, id, |f| f.on = true);
             }
             Command::Off(id) => {
                 lights(cards, id, |l| l.on = false);
                 faces(cards, id, false);
+                fan_cards(cards, id, |f| {
+                    f.on = false;
+                    f.percentage = None;
+                });
             }
             Command::Brightness(id, value) => lights(cards, id, |l| {
                 l.on = true;
@@ -2992,6 +3260,13 @@ impl Machine {
                     }
                 }
             }
+            Command::Percentage(id, value) => fan_cards(cards, id, |f| {
+                f.on = true;
+                f.percentage = Some(*value);
+            }),
+            Command::Direction(id, way) => fan_cards(cards, id, |f| f.direction = Some(Some(way.clone()))),
+            Command::Oscillate(id, on) => fan_cards(cards, id, |f| f.oscillating = Some(*on)),
+            Command::Preset(id, name) => fan_cards(cards, id, |f| f.preset = Some(name.clone())),
             _ => return false,
         }
         true
@@ -3997,6 +4272,86 @@ mod tests {
         assert_eq!(Rig::sends(&rig.long()), vec![Command::Open("cover.blind".into())],
                    "held on its own screen: open again, as it's closing");
         assert_eq!(rig.machine.mode, Mode::CoverSet { slot: 0, value: 45 }, "it stays open");
+    }
+
+    #[test]
+    fn a_fans_stops_jump_and_the_lowest_turns_it_off() {
+        let mut rig = deck_of(br#"{"cards":[{"kind":"fan","id":"fan.ac","name":"AC","on":true,"speedable":true,"percentage":33,
+            "speeds":[{"value":33,"label":"low"},{"value":66,"label":"medium"},{"value":100,"label":"high"}]}]}"#);
+        rig.turn(CARD_STEP);
+        rig.press();
+        assert_eq!(rig.machine.mode, Mode::FanSet { slot: 0, on: true, value: 33 });
+        rig.turn(VALUE_STEP);
+        assert_eq!(rig.machine.mode, Mode::FanSet { slot: 0, on: true, value: 66 });
+        let Card::Fan(card) = &rig.machine.cards.cards[0] else { panic!() };
+        assert_eq!(card.word(66), Some("medium"));
+        rig.turn(VALUE_STEP);
+        assert_eq!(rig.machine.mode, Mode::FanSet { slot: 0, on: true, value: 100 });
+        let Card::Fan(card) = &rig.machine.cards.cards[0] else { panic!() };
+        assert_eq!(card.word(100), Some("high"));
+        assert!(rig.input_with_clicks(Input::Turn(VALUE_STEP)).is_empty(), "no higher stop");
+        assert_eq!(Rig::sends(&rig.wait(SEND_EVERY)), vec![Command::Percentage("fan.ac".into(), 100)]);
+        rig.turn(-VALUE_STEP);
+        rig.turn(-VALUE_STEP);
+        assert_eq!(rig.machine.mode, Mode::FanSet { slot: 0, on: true, value: 33 });
+        let Card::Fan(card) = &rig.machine.cards.cards[0] else { panic!() };
+        assert_eq!(card.word(33), Some("low"));
+        assert!(Rig::sends(&rig.turn(-VALUE_STEP)).is_empty(), "the click that arrived at the lowest holds");
+        rig.now += DETENT;
+        assert_eq!(Rig::sends(&rig.turn(-VALUE_STEP)), vec![Command::Off("fan.ac".into())]);
+        assert_eq!(rig.machine.mode, Mode::FanSet { slot: 0, on: false, value: 0 });
+        rig.turn(VALUE_STEP);
+        assert_eq!(rig.machine.mode, Mode::FanSet { slot: 0, on: true, value: 33 }, "from off, the first stop");
+    }
+
+    #[test]
+    fn a_continuous_fan_moves_a_percent_and_an_on_off_fan_only_switches() {
+        let mut rig = deck_of(br#"{"cards":[
+            {"kind":"fan","id":"fan.dc","name":"DC","on":true,"speedable":true,"percentage":40},
+            {"kind":"fan","id":"fan.bath","name":"Bath","on":false,"speedable":false}]}"#);
+        rig.turn(CARD_STEP);
+        rig.press();
+        rig.turn(VALUE_STEP);
+        assert_eq!(rig.machine.mode, Mode::FanSet { slot: 0, on: true, value: 41 });
+        assert_eq!(Rig::sends(&rig.wait(SEND_EVERY)), vec![Command::Percentage("fan.dc".into(), 41)]);
+        rig.turn(-VALUE_STEP * 80);
+        assert_eq!(rig.machine.mode, Mode::FanSet { slot: 0, on: true, value: 1 }, "a spin stops at the bottom");
+        rig.now += DETENT;
+        assert_eq!(Rig::sends(&rig.turn(-VALUE_STEP)), vec![Command::Off("fan.dc".into())]);
+
+        rig.machine.go(Mode::Chooser(2), &mut vec![]);
+        rig.press();
+        assert_eq!(rig.machine.mode, Mode::FanSet { slot: 1, on: false, value: 0 });
+        assert!(Rig::sends(&rig.turn(VALUE_STEP * 3)).is_empty(), "an on/off fan's ring doesn't set a speed");
+        assert_eq!(Rig::sends(&rig.long()), vec![Command::On("fan.bath".into())]);
+        assert_eq!(rig.machine.mode, Mode::FanSet { slot: 1, on: true, value: 0 });
+    }
+
+    #[test]
+    fn a_fans_menu_flips_direction_and_oscillation_and_picks_a_preset() {
+        let mut rig = deck_of(br#"{"cards":[{"kind":"fan","id":"fan.ac","name":"AC","on":true,"speedable":true,"percentage":66,
+            "direction":"forward","oscillating":false,"presets":["sleep","breeze"],"preset":"sleep"}]}"#);
+        rig.turn(CARD_STEP);
+        rig.press();
+        rig.press();
+        let Mode::Menu { actions, .. } = rig.machine.mode.clone() else { panic!("its menu") };
+        assert_eq!(actions, vec![Action::Back, Action::Switch(false), Action::Direction, Action::Oscillate, Action::Presets]);
+        rig.rows(2);
+        assert_eq!(Rig::sends(&rig.press()), vec![Command::Direction("fan.ac".into(), "reverse".into())]);
+        let Card::Fan(card) = &rig.machine.cards.cards[0] else { panic!() };
+        assert_eq!(card.direction, Some(Some("reverse".into())));
+        rig.press();
+        rig.rows(3);
+        assert_eq!(Rig::sends(&rig.press()), vec![Command::Oscillate("fan.ac".into(), true)]);
+        rig.press();
+        rig.rows(4);
+        assert!(Rig::sends(&rig.press()).is_empty(), "presets: the list");
+        assert!(matches!(rig.machine.mode, Mode::FanList { slot: 0, selected: 0 }));
+        rig.rows(1);
+        assert_eq!(Rig::sends(&rig.press()), vec![Command::Preset("fan.ac".into(), "breeze".into())]);
+        assert!(matches!(rig.machine.mode, Mode::FanSet { slot: 0, on: true, .. }));
+        let Card::Fan(card) = &rig.machine.cards.cards[0] else { panic!() };
+        assert_eq!(card.preset.as_deref(), Some("breeze"));
     }
 
     /// An alarm card (Alarmo's, wanting a code only to disarm, as the

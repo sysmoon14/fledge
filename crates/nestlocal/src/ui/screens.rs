@@ -6,7 +6,7 @@ use super::icons;
 use crate::{locale, tr};
 use super::machine::Setting;
 use super::focus::{Focus, Phase, Plan};
-use super::model::{self, ActionCard, AlarmCard, AlarmMode, Alert, CameraCard, Card, ClimateCard, ClimateChoice, CoverCard, FocusCard, Glance,
+use super::model::{self, ActionCard, AlarmCard, AlarmMode, Alert, CameraCard, Card, ClimateCard, ClimateChoice, CoverCard, FanCard, FocusCard, Glance,
                    Layout, Light, LightsCard, Line, MediaCard, Nest, OptionsCard, Weather};
 use super::paint::{self, *};
 
@@ -34,6 +34,9 @@ pub enum Screen<'a> {
     /// A cover's card, and its position on the ring.
     CoverCard { card: &'a CoverCard },
     CoverSet { card: &'a CoverCard, value: u8 },
+    /// A fan's card, and its speed on the ring.
+    FanCard { card: &'a FanCard },
+    FanSet { card: &'a FanCard, on: bool, value: u8 },
     /// An alarm's card among the others: its state, still.
     AlarmCard { card: &'a AlarmCard },
     /// An alarm opened, at `now` (Unix seconds): its countdown, its going
@@ -146,6 +149,7 @@ pub fn draw(fonts: &Fonts, screen: &Screen, sweep: Option<f32>) -> Canvas {
         Screen::OptionList { card, selected } => option_list(fonts, card, *selected, Layer::Whole),
         Screen::Members { card, selected } => lights_listed(fonts, &card.name, &card.members, *selected, Layer::Whole),
         Screen::CoverCard { card } => cover_card(fonts, card),
+        Screen::FanCard { card } => fan_card(fonts, card),
         Screen::AlarmCard { card } => alarm_screen(fonts, card, None, None),
         Screen::AlarmView { card, now, note } => alarm_screen(fonts, card, Some(*now), *note),
         Screen::AlarmPad { card, arm, at, entered, waiting, note, locked, now } => {
@@ -179,6 +183,7 @@ pub fn still(fonts: &Fonts, screen: &Screen) -> Canvas {
         Screen::LightHue { light, .. } => light_dial_still(fonts, light, tr!("light.colour"), None),
         Screen::Volume { card, .. } => volume_still(fonts, card, parked(screen)),
         Screen::CoverSet { card, .. } => cover_still(fonts, card, true, parked(screen)),
+        Screen::FanSet { card, on, value } => fan_still(fonts, card, true, *on, *value, parked(screen)),
         Screen::NestSet { nest, target, setting, .. } => {
             nest_still(fonts, &setting_to(nest, *target, *setting), nest.card.target.map(|_| *target), *setting, unix_now(),
                        parked(screen))
@@ -197,6 +202,7 @@ pub fn moving(p: &mut Canvas, fonts: &Fonts, screen: &Screen, sweep: Option<f32>
         Screen::LightHue { value, .. } => hue_moving(p, live.as_deref_mut(), fonts, *value, sweep),
         Screen::Volume { card, value } => volume_moving(p, live.as_deref_mut(), fonts, card, *value, sweep),
         Screen::CoverSet { card, value } => cover_moving(p, live.as_deref_mut(), fonts, card, *value, sweep),
+        Screen::FanSet { card, on, value } => fan_moving(p, live.as_deref_mut(), fonts, card, *on, *value, sweep),
         Screen::NestSet { nest, target, pulse, shown, setting } => {
             // A mode with no temperature (dry, fan only): nothing to set.
             let target = nest.card.target.map(|_| *target);
@@ -232,6 +238,9 @@ fn still_part_key(screen: &Screen) -> Option<String> {
         Screen::Volume { card, .. } => Some(format!("volume {} {}", card.name, card.state)),
         Screen::CoverSet { card, .. } => Some(format!("cover {} {} {} {} {}", card.id, card.name, card.icon, card.state,
                                                      card.positionable)),
+        Screen::FanSet { card, on, value } => {
+            Some(format!("fan {} {} {} {} {on} {}", card.id, card.name, card.icon, card.speedable, fan_caption(card, *on, *value)))
+        }
         Screen::NestSet { nest, target, setting, .. } => {
             let nest = setting_to(nest, *target, *setting);
             // Turning only changes it in Eco (its leaf gives way).
@@ -319,6 +328,9 @@ pub fn parked(screen: &Screen) -> Parked {
         Screen::Volume { card, value } => edge_of(*value as i32, card.volume_ring(), |v| v.to_string()),
         Screen::CoverSet { card, value } if card.positionable => {
             edge_of(*value as i32, card.position_ring(), |v| format!("{v}%"))
+        }
+        Screen::FanSet { card, on: true, value } if card.speedable && card.speeds.is_empty() && *value > 0 => {
+            edge_of(*value as i32, card.percentage_ring(), |v| format!("{v}%"))
         }
         Screen::NestSet { nest, target, .. } if nest.card.target.is_some() && nest.card.mode != "off" => {
             edge_of((*target * 10.0).round() as i32, nest.card.ring(), |v| degrees(v as f64 / 10.0))
@@ -2287,6 +2299,72 @@ fn cover_moving(p: &mut Canvas, mut live: Option<&mut paint::Live>, fonts: &Font
     }
 }
 
+/// Fans' accent: a cool teal, beside covers' blue.
+const FAN: [u8; 3] = [126, 196, 220];
+
+/// A speed's word: low, medium, high in the screen's language; a digit as itself.
+pub fn fan_speed_word(label: &str) -> String {
+    locale::named("fan", label).map(str::to_owned).unwrap_or_else(|| {
+        if label.chars().all(|c| c.is_ascii_digit()) { label.to_owned() } else { capitalise(label) }
+    })
+}
+
+/// What a fan says large: its percent is drawn with the ring, so here nothing.
+fn fan_caption(card: &FanCard, on: bool, value: u8) -> String {
+    if on && card.speedable && value > 0 {
+        if card.speeds.is_empty() {
+            return String::new();
+        }
+        return card.word(value).map(fan_speed_word).unwrap_or_default();
+    }
+    if on { tr!("state.on").to_owned() } else { tr!("state.off").to_owned() }
+}
+
+/// A fan as its card shows it: its speed on the ring, or on and off.
+fn fan_card(fonts: &Fonts, card: &FanCard) -> Canvas {
+    let value = card.percentage.unwrap_or(0);
+    let mut p = fan_still(fonts, card, false, card.on, value, None);
+    fan_moving(&mut p, None, fonts, card, card.on, value, None);
+    p
+}
+
+/// `opened`: its own screen, which says what a hold does.
+fn fan_still(fonts: &Fonts, card: &FanCard, opened: bool, on: bool, value: u8, parked: Parked) -> Canvas {
+    let mut p = paint::face(BLACK);
+    let accent = if on { FAN } else { GREY };
+    let found = icons::lookup(&card.icon, &card.id).or_else(|| icons::lookup("mdi:fan", ""));
+    if let Some(found) = found {
+        paint::icon(&mut p, found, HALF, 98.0, 40.0, colour(accent));
+    }
+    label(&mut p, fonts, 150.0, &card.name, accent);
+    let caption = fan_caption(card, on, value);
+    if !caption.is_empty() {
+        let size = if card.speedable && on { 64.0 } else { 80.0 };
+        let caption = paint::fit(fonts.regular(), size, &caption, 0.0, 340.0);
+        paint::text(&mut p, fonts.regular(), size, HALF, NUMBER_BASELINE - 12.0, &caption, 0.0, WHITE);
+    }
+    if parked.as_ref().is_some_and(|edge| parked_words(&mut p, fonts, edge, PARKED_WORDS, GREY)) {
+    } else if opened {
+        line(&mut p, fonts, 366.0, if on { tr!("fan.hold_off") } else { tr!("fan.hold_on") }, GREY);
+    }
+    p
+}
+
+fn fan_moving(p: &mut Canvas, mut live: Option<&mut paint::Live>, fonts: &Fonts, card: &FanCard, on: bool, value: u8,
+              sweep: Option<f32>) {
+    let speed = on && card.speedable && value > 0;
+    if !speed {
+        // On or off: the whole ring lit while on. A speed with no percentage yet, the same.
+        ring_on(p, live.as_deref_mut(), |_| if on { colour(FAN) } else { colour(DIM) }, &[]);
+        return;
+    }
+    let top = paint::tick_at(sweep.unwrap_or(along(value as f32, card.percentage_ends().map(f32::from))));
+    ring_on(p, live.as_deref_mut(), |i| if i <= top { colour(FAN) } else { colour(DIM) }, &[top]);
+    if card.speeds.is_empty() {
+        big_number_on(p, live, fonts, value as f64, false, "%", number_tint(card.percentage_ring(), value as i32));
+    }
+}
+
 pub fn capitalise(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
@@ -2663,6 +2741,7 @@ pub fn accent(screen: &Screen) -> [u8; 3] {
         Screen::NestSet { nest, .. } if nest.card.mode == "cool" => COOL,
         Screen::NestSet { .. } => HEAT,
         Screen::CoverSet { .. } => COVER,
+        Screen::FanSet { on, .. } => if *on { FAN } else { GREY },
         Screen::ActionCard { .. } => ACTION,
         Screen::AlarmView { .. } => ALARM_ARMED,
         Screen::Focus { at, .. } => focus_colour(at.focus).0,
