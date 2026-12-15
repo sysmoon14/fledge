@@ -697,6 +697,10 @@ pub struct Machine {
     /// What was lately sent each device (EXPECT), to see a change made
     /// elsewhere at once.
     trails: Vec<Trail>,
+    /// Each light's brightness as Home Assistant last said while it was on:
+    /// it says none while a light is off, and one switched on comes back
+    /// at it, so its dimmer shows that, not full.
+    levels: std::collections::HashMap<String, u8>,
     /// The Focus card's timer (focus.rs), the runtime's to load and keep.
     pub focus: Focus,
     /// The wall clock (Unix seconds) at an instant: the timer runs by it.
@@ -716,7 +720,7 @@ impl Machine {
             alarm_code: None, alarm_arming: None, alarm_wait: None, alarm_note: None, alarm_locked: None,
             settings_unlocked: false, settings_tries: 0, settings_locked: None, settings_note: None,
             alarm_open: Vec::new(), alarm_drawn: None, expected: Vec::new(), reported: Cards::default(), trails: Vec::new(),
-            focus: Focus::default(), wall: (now, 1_800_000_000.0), focus_drawn: None,
+            levels: Default::default(), focus: Focus::default(), wall: (now, 1_800_000_000.0), focus_drawn: None,
         }
     }
 
@@ -956,9 +960,16 @@ impl Machine {
         // elsewhere (a phone, straight after a turn). What was sent stops
         // standing over it, and an open screen shows it now.
         let mut elsewhere = false;
+        // A light switched on, and not turned since: what Home Assistant
+        // says of it while it comes on (its own brightness, a fade, another
+        // integration setting it) its open dimmer takes at once.
+        let mut came_on = Vec::new();
         let mut trails = std::mem::take(&mut self.trails);
         trails.retain_mut(|trail| {
             if trail.explains(trail.aspect.read(&cards, &trail.id)) {
+                if trail.on && trail.sent.is_empty() && trail.caught {
+                    came_on.push(trail.id.clone());
+                }
                 return true;
             }
             self.expected.retain(|(c, _)| Aspect::of(c).is_none_or(|(id, aspect, _)| id != trail.id || aspect != trail.aspect));
@@ -966,6 +977,15 @@ impl Machine {
             false
         });
         self.trails = trails;
+        for card in &cards.cards {
+            if let Card::Lights(card) = card {
+                for light in card.lights.iter().chain(card.members.iter()) {
+                    if let (true, Some(level)) = (light.on, light.brightness) {
+                        self.levels.insert(light.id.clone(), level);
+                    }
+                }
+            }
+        }
         self.reported = cards.clone();
         self.wake_moved |= cards.wake() != self.cards.wake() && !self.cards.cards.is_empty();
         self.cards = cards;
@@ -978,6 +998,7 @@ impl Machine {
         for (command, _) in self.expected.clone() {
             self.apply_sent(&command);
         }
+        self.remember_levels();
         self.alarms_changed(out);
         let (deck, card) = (self.deck().len(), self.thermostat_card());
         let fine = |mode: &Mode, cards: &Cards| match mode {
@@ -1013,12 +1034,33 @@ impl Machine {
             Mode::Menu { view, .. } => view.as_ref(),
             mode => mode,
         };
+        let dimming = match self.mode {
+            Mode::LightDim { slot, light, .. } => match self.card(slot) {
+                Some(Card::Lights(card)) => card.lights.get(light).is_some_and(|l| came_on.contains(&l.id)),
+                _ => false,
+            },
+            _ => false,
+        };
         if !fine(shown, &self.cards) {
             self.go(Mode::Home, out);
-        } else if elsewhere {
+        } else if elsewhere || dimming {
             self.follow();
         }
         self.dirty = true;
+    }
+
+    /// A light off shows the brightness it last had (levels): Home
+    /// Assistant gives none for it, and it comes back on at that.
+    fn remember_levels(&mut self) {
+        for card in &mut self.cards.cards {
+            if let Card::Lights(card) = card {
+                for light in card.lights.iter_mut().chain(card.members.iter_mut()) {
+                    if light.brightness.is_none() {
+                        light.brightness = self.levels.get(&light.id).copied();
+                    }
+                }
+            }
+        }
     }
 
     /// Whether the cards should run: there are some, and nlclient is up.
@@ -3442,6 +3484,7 @@ impl Machine {
             for (command, _) in self.expected.clone() {
                 self.apply_sent(&command);
             }
+            self.remember_levels();
             self.dirty = true;
         }
         if let Mode::Alert { id, .. } = &self.mode {
@@ -3804,6 +3847,93 @@ mod tests {
         assert_eq!(rig.machine.mode, Mode::LightDim { slot: 1, light: 0, on: false, value: 100 }, "held in the menu: out of it");
         assert_eq!(Rig::sends(&rig.input(Input::LongPress)), vec![Command::On("switch.fan".into())], "held: switched");
         assert_eq!(rig.machine.mode, Mode::LightDim { slot: 1, light: 0, on: true, value: 100 });
+    }
+
+    /// One lamp's card, as Home Assistant says (no brightness while off).
+    fn one_lamp(on: bool, brightness: Option<u8>) -> Cards {
+        let brightness = brightness.map_or("null".to_owned(), |b| b.to_string());
+        Cards::parse(format!(r#"{{"cards":[{{"kind":"lights","name":"Lamp","icon":"","lights":[
+            {{"id":"light.lamp","name":"Lamp","on":{on},"dimmable":true,"brightness":{brightness}}}]}}]}}"#).as_bytes()).unwrap()
+    }
+
+    /// The lamp's card opened from the dark display.
+    fn open_lamp(cards: Cards) -> Rig {
+        let mut rig = Rig::with(cards);
+        rig.lit = false;
+        rig.press();
+        rig.lit = true;
+        rig.turn(CARD_STEP);
+        rig.press();
+        rig
+    }
+
+    #[test]
+    fn a_light_held_on_shows_the_brightness_it_last_had() {
+        let mut rig = Rig::with(one_lamp(true, Some(30)));
+        rig.machine.set_cards(one_lamp(false, None), &mut vec![]);
+        rig.lit = false;
+        rig.press();
+        rig.lit = true;
+        rig.turn(CARD_STEP);
+        rig.press();
+        let dim = |on| Mode::LightDim { slot: 0, light: 0, on, value: 30 };
+        assert_eq!(rig.machine.mode, dim(false), "off: at what it had");
+        let sent = Rig::sends(&rig.long());
+        assert_eq!(sent, vec![Command::On("light.lamp".into())], "held: on, nothing more");
+        rig.machine.sent(&sent[0], rig.now);
+        assert_eq!(rig.machine.mode, dim(true), "on at it, not full");
+        rig.machine.set_cards(one_lamp(true, Some(30)), &mut vec![]);
+        assert!(Rig::sends(&rig.wait(EXPECT * 2)).is_empty(), "and nothing goes after it");
+        assert_eq!(rig.machine.mode, dim(true));
+    }
+
+    #[test]
+    fn a_light_held_on_takes_home_assistant_s_brightness_at_once() {
+        let mut rig = open_lamp(one_lamp(false, None));
+        assert_eq!(rig.machine.mode, Mode::LightDim { slot: 0, light: 0, on: false, value: 100 }, "never seen on");
+        for command in Rig::sends(&rig.long()) {
+            rig.machine.sent(&command, rig.now);
+        }
+        rig.wait(300 * MS);
+        rig.machine.set_cards(one_lamp(true, Some(3)), &mut vec![]);
+        assert_eq!(rig.machine.mode, Mode::LightDim { slot: 0, light: 0, on: true, value: 3 }, "its own, not after FOLLOW_AFTER");
+        assert!(Rig::sends(&rig.wait(EXPECT * 2)).is_empty());
+        // Off, and again at that.
+        for command in Rig::sends(&rig.long()) {
+            rig.machine.sent(&command, rig.now);
+        }
+        rig.machine.set_cards(one_lamp(false, None), &mut vec![]);
+        rig.wait(EXPECT * 2);
+        assert_eq!(rig.machine.mode, Mode::LightDim { slot: 0, light: 0, on: false, value: 3 });
+    }
+
+    #[test]
+    fn a_light_coming_on_at_another_level_shows_each_report_until_turned() {
+        let mut rig = Rig::with(one_lamp(true, Some(30)));
+        rig.machine.set_cards(one_lamp(false, None), &mut vec![]);
+        rig.lit = false;
+        rig.press();
+        rig.lit = true;
+        rig.turn(CARD_STEP);
+        rig.press();
+        let dim = |value| Mode::LightDim { slot: 0, light: 0, on: true, value };
+        for command in Rig::sends(&rig.long()) {
+            rig.machine.sent(&command, rig.now);
+        }
+        assert_eq!(rig.machine.mode, dim(30), "what it last had");
+        rig.wait(200 * MS);
+        rig.machine.set_cards(one_lamp(true, Some(50)), &mut vec![]);
+        assert_eq!(rig.machine.mode, dim(50), "changed while it was off: Home Assistant's, at once");
+        rig.wait(400 * MS);
+        rig.machine.set_cards(one_lamp(true, Some(80)), &mut vec![]);
+        assert_eq!(rig.machine.mode, dim(80), "still coming on: at once too");
+        // Turned: the hand's value stands over what comes back meanwhile.
+        for command in Rig::sends(&rig.turn(VALUE_STEP * 5).into_iter().chain(rig.wait(SEND_EVERY)).collect::<Vec<_>>()) {
+            rig.machine.sent(&command, rig.now);
+        }
+        assert_eq!(rig.machine.mode, dim(85));
+        rig.machine.set_cards(one_lamp(true, Some(81)), &mut vec![]);
+        assert_eq!(rig.machine.mode, dim(85), "Home Assistant catching up isn't followed");
     }
 
     fn lamp_and_fan(dim_off: &str) -> Rig {
