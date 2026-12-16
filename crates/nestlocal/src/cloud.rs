@@ -294,9 +294,17 @@ impl Cloud {
         } else if path.ends_with("/put") {
             self.put(body)
         } else {
-            // GET transport/device/<serial>: what the server holds.
+            // GET transport/device/<serial>: what the server holds. The
+            // device takes the revisions listed as received, so a bucket
+            // with a change it lacks moves past the one listed.
             let all: Vec<_> = self.store.all().into_iter().map(|o| (o, false)).collect();
-            self.reply_bytes(objects_json(&all))
+            let reply = self.reply_bytes(objects_json(&all));
+            for (o, _) in &all {
+                if o.unconfirmed.is_some() {
+                    self.store.resend(&o.key);
+                }
+            }
+            reply
         }
     }
 
@@ -358,6 +366,7 @@ impl Cloud {
                     self.store.merge(key, v, rev, ts, true);
                 }
             }
+            let lacking = m.get("object_revision").is_some() && self.store.confirm(key, rev);
             match self.store.get(key) {
                 Some(srv) if srv.timestamp > 0 && (ts == 0 || srv.timestamp > ts) => out.push((srv, true)), // ours is newer
                 // The device is ahead, or we never saw this bucket (a fresh
@@ -365,6 +374,9 @@ impl Cloud {
                 // bucket we lack goes back empty, at revision/timestamp 0.
                 Some(srv) if srv.timestamp < ts => out.push((srv, false)),
                 None => out.push((Object { key: key.to_string(), ..Default::default() }, false)),
+                // The device holds our timestamp, but a revision from before
+                // Home Assistant's change: sent again, past its copy.
+                Some(srv) if lacking => out.push((self.store.resend(key).unwrap_or(srv), true)),
                 Some(_) => {}
             }
         }
@@ -422,8 +434,23 @@ impl Cloud {
                                                             | "base_object_revision" | "if_object_revision" | "op"))
                     .map(|(k, v)| (k.clone(), v.clone())).collect(),
             };
+            // The device takes the answer's revision as its copy's. A put
+            // based on an older revision than ours lacks a server change
+            // (Home Assistant's, made while no subscribe was held), which
+            // then needs a newer revision still for its next subscribe to
+            // fetch it. Without a base, any change it has yet to confirm.
+            let missed = match m.get("base_object_revision").and_then(Value::as_i64) {
+                Some(base) => {
+                    let behind = self.store.get(key).is_some_and(|srv| srv.revision > base);
+                    self.store.confirm(key, base) || behind
+                }
+                None => self.store.get(key).is_some_and(|srv| srv.unconfirmed.is_some()),
+            };
             let (o, _) = self.store.merge(key, &fields, 0, 0, true);
             out.push((o, false));
+            if missed {
+                self.store.resend(key);
+            }
         }
         self.reply_bytes(objects_json(&out))
     }
@@ -625,6 +652,80 @@ mod tests {
         let body = r.into_body().collect().await.unwrap().to_bytes();
         assert!(body.is_empty(), "{body:?}");
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// The device subscribes holding shared.S at `rev` and `ts`; the answer's body.
+    async fn subscribe_at(c: &Cloud, rev: &Value, ts: &Value) -> String {
+        let body = format!(r#"{{"objects":[{{"object_key":"shared.S","object_revision":{rev},"object_timestamp":{ts}}}]}}"#);
+        call(c, "/transport/v7/subscribe", &body).await.2
+    }
+
+    /// The first object's revision and timestamp in an answer.
+    fn stamps(body: &str) -> (Value, Value) {
+        let answer: Value = serde_json::from_str(body).unwrap();
+        (answer["objects"][0]["object_revision"].clone(), answer["objects"][0]["object_timestamp"].clone())
+    }
+
+    #[tokio::test]
+    async fn a_put_from_a_copy_lacking_a_server_change_leaves_the_change_to_fetch() {
+        let c = cloud();
+        c.store.merge("shared.S", &fields!{"target_temperature" => 18.5}, 4, 100, true);
+        subscribe_at(&c, &json!(4), &json!(100)).await;
+        // Home Assistant's setpoint, which no held subscribe carried.
+        c.store.merge("shared.S", &fields!{"target_temperature" => 20.5}, 0, 0, false);
+        let (_, _, body) = call(&c, "/transport/v7/put",
+            r#"{"objects":[{"object_key":"shared.S","base_object_revision":4,"value":{"current_temperature":21}}]}"#).await;
+        // nlclient takes the answer's revision and timestamp as its copy's.
+        let (rev, ts) = stamps(&body);
+        let body = subscribe_at(&c, &rev, &ts).await;
+        assert!(body.contains(r#""target_temperature":20.5"#), "{body}");
+        // Holding that, it has every change: a put answers as before, and the next subscribe gets nothing.
+        let (rev, ts) = stamps(&body);
+        let (_, _, body) = call(&c, "/transport/v7/put", &format!(
+            r#"{{"objects":[{{"object_key":"shared.S","base_object_revision":{rev},"value":{{"current_temperature":22}}}}]}}"#)).await;
+        let (rev2, ts2) = stamps(&body);
+        assert!(c.store.get("shared.S").unwrap().unconfirmed.is_none());
+        assert_eq!(rev2.as_i64().unwrap(), rev.as_i64().unwrap() + 1);
+        assert!(ts2.as_i64() > ts.as_i64());
+        assert_eq!(subscribe_at(&c, &rev2, &ts2).await, r#"{"objects":null}"#);
+    }
+
+    #[tokio::test]
+    async fn a_device_holding_a_revision_without_its_change_is_sent_it() {
+        let c = cloud();
+        c.store.merge("shared.S", &fields!{"target_temperature" => 18.5}, 4, 100, true);
+        subscribe_at(&c, &json!(4), &json!(100)).await;
+        c.store.merge("shared.S", &fields!{"target_temperature" => 20.5}, 0, 0, false);
+        // GET transport/device lists revisions without values.
+        let (_, _, listed) = call(&c, "/transport/v7/device/S", "").await;
+        let (rev, ts) = stamps(&listed);
+        let body = subscribe_at(&c, &rev, &ts).await;
+        assert!(body.contains(r#""target_temperature":20.5"#), "{body}");
+        // A put that names no base, while a change is unconfirmed.
+        c.store.merge("shared.S", &fields!{"target_temperature" => 21}, 0, 0, false);
+        let (_, _, body) = call(&c, "/transport/v7/put",
+            r#"{"objects":[{"object_key":"shared.S","value":{"current_temperature":21}}]}"#).await;
+        let (rev, ts) = stamps(&body);
+        let body = subscribe_at(&c, &rev, &ts).await;
+        assert!(body.contains(r#""target_temperature":21"#), "{body}");
+        // Holding the revision from before the change, at its timestamp: sent again, past it.
+        c.store.merge("shared.S", &fields!{"target_temperature" => 22}, 0, 0, false);
+        let o = c.store.get("shared.S").unwrap();
+        let body = subscribe_at(&c, &json!(o.revision - 1), &json!(o.timestamp)).await;
+        assert!(body.contains(r#""target_temperature":22"#), "{body}");
+        assert!(stamps(&body).1.as_i64().unwrap() > o.timestamp);
+    }
+
+    #[tokio::test]
+    async fn a_bucket_the_device_never_subscribed_to_tracks_nothing() {
+        let c = cloud();
+        c.store.merge("shared.S", &fields!{"target_temperature" => 18.5}, 4, 100, true);
+        c.store.merge("shared.S", &fields!{"target_temperature" => 20.5}, 0, 0, false);
+        let o = c.store.get("shared.S").unwrap();
+        assert!(o.unconfirmed.is_none() && !o.synced);
+        // Its device list stays as it is.
+        let (_, _, listed) = call(&c, "/transport/v7/device/S", "").await;
+        assert_eq!(stamps(&listed), (json!(o.revision), json!(o.timestamp)));
     }
 
     #[tokio::test]

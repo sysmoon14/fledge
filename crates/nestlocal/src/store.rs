@@ -25,6 +25,14 @@ pub struct Object {
     pub timestamp: i64,
     #[serde(default, deserialize_with = "deserialize_fields")]
     pub value: Fields,
+    /// The device syncs this bucket: its subscribes say which revision it
+    /// holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synced: bool,
+    /// The revision of the latest server-side change (Home Assistant's) the
+    /// device has yet to report holding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed: Option<i64>,
 }
 
 fn deserialize_fields<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Fields, D::Error> {
@@ -67,6 +75,14 @@ pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// The timestamp for a change the store makes itself: now, but past
+/// `after`. nlclient takes a bucket only with a timestamp newer than its
+/// copy's, so one stamped from a clock behind the bucket's would never reach
+/// it.
+fn stamp_after(after: i64) -> i64 {
+    now_ms().max(after.saturating_add(1))
+}
+
 impl Store {
     /// The store at path, with the buckets the file there holds.
     pub fn new(path: impl Into<PathBuf>) -> Arc<Store> {
@@ -91,7 +107,8 @@ impl Store {
     }
 
     /// Applies fields to a bucket. A change bumps the revision (or sets rev,
-    /// when it is ahead) and the timestamp (ts, or now when 0); an identical
+    /// when it is ahead) and the timestamp (ts, or now and past the bucket's
+    /// when 0); an identical
     /// merge changes nothing, so the device is not sent back what it already
     /// has.
     /// from_device marks changes the device made itself: they are not pushed
@@ -112,7 +129,10 @@ impl Store {
             }
             if changed {
                 o.revision = if rev > o.revision { rev } else { o.revision + 1 };
-                o.timestamp = if ts > 0 { ts } else { now_ms() };
+                o.timestamp = if ts > 0 { ts } else { stamp_after(o.timestamp) };
+                if !from_device && o.synced {
+                    o.unconfirmed = Some(o.revision);
+                }
             }
             let object = o.clone();
             let subs: Vec<_> = if changed && !from_device { inner.subs.values().cloned().collect() } else { vec![] };
@@ -128,6 +148,47 @@ impl Store {
             }
         }
         (object, changed)
+    }
+
+    /// The device reports holding `key` at `revision`. True when the bucket
+    /// has a server-side change it still lacks.
+    pub fn confirm(&self, key: &str, revision: i64) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(o) = inner.objects.get_mut(key) else {
+            return false;
+        };
+        let before = (o.synced, o.unconfirmed);
+        o.synced = true;
+        let lacking = o.unconfirmed.is_some_and(|r| r > revision);
+        if !lacking {
+            o.unconfirmed = None;
+        }
+        if (o.synced, o.unconfirmed) != before {
+            self.dirty.notify_one();
+        }
+        lacking
+    }
+
+    /// Sends a bucket to the device again, at a revision and timestamp past
+    /// the ones it holds: it took a revision whose change it lacks (a put's
+    /// answer, the device list), so only a newer one gets the change to it.
+    pub fn resend(&self, key: &str) -> Option<Object> {
+        let (object, subs) = {
+            let mut inner = self.inner.lock().unwrap();
+            let o = inner.objects.get_mut(key)?;
+            o.revision += 1;
+            o.timestamp = stamp_after(o.timestamp);
+            if o.unconfirmed.is_some() {
+                o.unconfirmed = Some(o.revision);
+            }
+            let object = o.clone();
+            (object, inner.subs.values().cloned().collect::<Vec<_>>())
+        };
+        self.dirty.notify_one();
+        for sub in subs {
+            let _ = sub.try_send(vec![object.clone()]);
+        }
+        Some(object)
     }
 
     /// Server-side changes, for a held subscribe, until the subscription is
@@ -196,6 +257,46 @@ pub mod tests {
         assert!(!changed && o.revision == 1);
         let (o, changed) = s.merge("device.S", &fields!{"t" => 21}, 7, 1234, true);
         assert!(changed && o.revision == 7 && o.timestamp == 1234 && o.value["t"] == json!(21));
+    }
+
+    #[test]
+    fn changes_stamp_past_a_bucket_from_a_clock_ahead() {
+        let s = temp_store();
+        let ahead = now_ms() + 86_400_000;
+        s.merge("shared.S", &fields!{"t" => 20}, 4, ahead, true);
+        let (o, _) = s.merge("shared.S", &fields!{"t" => 21}, 0, 0, false);
+        assert_eq!((o.revision, o.timestamp), (5, ahead + 1));
+        let (o, _) = s.merge("shared.S", &fields!{"h" => 40}, 0, 0, true);
+        assert_eq!((o.revision, o.timestamp), (6, ahead + 2));
+        let o = s.resend("shared.S").unwrap();
+        assert_eq!((o.revision, o.timestamp), (7, ahead + 3));
+    }
+
+    #[test]
+    fn a_server_change_stays_unconfirmed_until_the_device_holds_it() {
+        let s = temp_store();
+        s.merge("shared.S", &fields!{"t" => 20}, 4, 100, true);
+        assert!(!s.confirm("shared.S", 4));
+        let (mut rx, _sub) = s.subscribe();
+        s.merge("shared.S", &fields!{"t" => 21}, 0, 0, false);
+        assert_eq!(rx.try_recv().unwrap()[0].revision, 5);
+        // The device's own change leaves it unconfirmed.
+        s.merge("shared.S", &fields!{"h" => 40}, 0, 0, true);
+        assert_eq!(s.get("shared.S").unwrap().unconfirmed, Some(5));
+        assert!(s.confirm("shared.S", 4));
+        // A resend moves it on, and wakes held subscribes.
+        let o = s.resend("shared.S").unwrap();
+        assert_eq!((o.revision, o.unconfirmed), (7, Some(7)));
+        assert_eq!(rx.try_recv().unwrap()[0].revision, 7);
+        assert!(s.confirm("shared.S", 6));
+        assert!(!s.confirm("shared.S", 7));
+        assert_eq!(s.get("shared.S").unwrap().unconfirmed, None);
+        assert!(s.resend("missing").is_none() && !s.confirm("missing", 1));
+        // Both are kept through a restart.
+        s.merge("shared.S", &fields!{"t" => 22}, 0, 0, false);
+        s.write(&s.all()).unwrap();
+        let o = Store::new(s.path.clone()).get("shared.S").unwrap();
+        assert!(o.synced && o.unconfirmed == Some(o.revision));
     }
 
     #[test]
