@@ -17,12 +17,14 @@
   <tr><td><code>title</code></td><td></td><td>A title above it.</td></tr>
   <tr><td><code>icon</code></td><td></td><td>An <code>mdi:</code> icon.</td></tr>
   <tr><td><code>camera</code></td><td></td><td>A camera entity: its picture, taken now, fills the screen. A camera with no stills (Google Nest cameras that stream over WebRTC, for one) shows the notification without a picture; use <code>image</code> for those.</td></tr>
+  <tr><td><code>live</code></td><td></td><td>With <code>camera</code>: <code>true</code> takes its picture again about every three seconds for as long as the notification shows. Left out, it's taken once. Needs v0.24.0 of the integration.</td></tr>
   <tr><td><code>image</code></td><td></td><td>An image entity, such as a doorbell's last event picture: used like a camera's. Needs Fledge v0.14.0.</td></tr>
   <tr><td><code>sound</code></td><td></td><td><code>chime</code>, <code>click</code> or <code>none</code>. Left out, the panel's choice for notifications (the chime unless you change it). Needs Fledge v0.14.0.</td></tr>
   <tr><td><code>timeout</code></td><td></td><td>Seconds before it dismisses itself, 3 to 3600. Default 30.</td></tr>
   <tr><td><code>tag</code></td><td></td><td>Names it, for <code>fledge.dismiss</code> and the answer's event.</td></tr>
   <tr><td><code>thermostat</code></td><td></td><td>With more than one Nest, which ones show it (device IDs). All of them when left out.</td></tr>
 </table></div>
+<p>The notification shows at once, and its picture follows as soon as the camera gives it. Until then, or if there is none, the Nest shows the icon, title and message.</p>
 <p>The panel's <strong>Notifications</strong> tab writes one for you, sends it to the Nest to try, and copies it as an action.</p>
 
 <h2 id="doorbell">The doorbell</h2>
@@ -39,6 +41,7 @@
           title: Someone's at the front door
           message: Front door
           camera: camera.front_door
+          live: true
           tag: doorbell
           timeout: 60</code></pre>
 
