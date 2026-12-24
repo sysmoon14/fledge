@@ -206,11 +206,13 @@ fn setpoint_now(days: &Value, at: Local) -> Option<f64> {
 }
 
 impl HeatControl {
-    /// Kept at `file`, as found there.
+    /// Kept at `file`, as found there. One that can't be read is logged and
+    /// left as it is until something changes: a schedule aside may be in it.
     pub fn at(file: PathBuf) -> HeatControl {
-        let kept = std::fs::read_to_string(&file).ok()
-            .and_then(|t| serde_json::from_str::<Kept>(&t).ok())
-            .unwrap_or_default();
+        let kept = crate::durable::read_json::<Kept>(&file).unwrap_or_else(|e| {
+            crate::logf!("heat control: {e}: off, with any schedule kept aside there lost; check the Nest's schedule and target");
+            None
+        }).unwrap_or_default();
         HeatControl { file: Mutex::new(file), inner: Mutex::new(Inner { kept, ..Default::default() }) }
     }
 
@@ -223,7 +225,7 @@ impl HeatControl {
 
     fn save(&self, kept: &Kept) {
         let file = self.file.lock().unwrap().clone();
-        if let Err(e) = std::fs::write(&file, serde_json::to_string(kept).unwrap_or_default()) {
+        if let Err(e) = crate::durable::replace(&file, serde_json::to_string(kept).unwrap_or_default().as_bytes(), 0o600) {
             crate::logf!("heat control: {}: {e}", file.display());
         }
     }
@@ -471,6 +473,28 @@ pub mod tests {
         assert_eq!(shared["target_temperature"], json!(17.0), "the schedule's for now, not HEAT");
         assert_eq!(c.phase(), Phase::OnItsOwn);
         assert!(!HeatControl::at(file).holding());
+    }
+
+    #[test]
+    fn a_half_written_file_starts_it_off_and_stays_until_the_next_change() {
+        let file = temp_file();
+        let c = HeatControl::at(file.clone());
+        c.set_enabled(true, MON);
+        c.ask(Ask::parse("ON").unwrap(), 0, Some(&week()), &Fields::new(), &Fields::new()).unwrap();
+        let whole = std::fs::read_to_string(&file).unwrap();
+        assert!(serde_json::from_str::<Kept>(&whole).unwrap().aside.is_some());
+        let mut partial = file.as_os_str().to_owned();
+        partial.push(".partial");
+        assert!(!PathBuf::from(partial).exists(), "replaced, nothing left beside it");
+
+        let half = &whole[..whole.len() / 2];
+        std::fs::write(&file, half).unwrap();
+        let after = HeatControl::at(file.clone());
+        assert_eq!(after.phase(), Phase::Nest);
+        assert!(after.tick(1, MON, &Fields::new()).is_empty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), half, "left to look into");
+        after.set_enabled(true, MON);
+        assert_eq!(HeatControl::at(file).phase(), Phase::OnItsOwn, "whole again");
     }
 
     #[test]

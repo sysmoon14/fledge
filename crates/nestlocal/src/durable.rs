@@ -1,6 +1,6 @@
 //! Replacing a file so that a power cut leaves the old one or the new one,
 //! never a short or empty one: the unit loses power whenever it is pulled
-//! off its base.
+//! off its base. And reading one back, an unreadable one told from none.
 
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -19,10 +19,37 @@ pub fn replace(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
+/// The JSON kept at `path`, or None with no file there. A file that can't be
+/// read, or isn't the JSON it should be, is an error naming it.
+pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    serde_json::from_slice(&bytes).map(Some).map_err(|e| format!("{}: {e} ({} bytes)", path.display(), bytes.len()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_half_written_file_is_an_error_and_no_file_is_none() {
+        let dir = std::env::temp_dir().join(format!("nestlocal-durable-json-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kept");
+        assert_eq!(read_json::<serde_json::Value>(&path), Ok(None));
+        std::fs::write(&path, "{\"on\": true}").unwrap();
+        assert_eq!(read_json(&path), Ok(Some(serde_json::json!({"on": true}))));
+        for broken in ["", "{\"on\": tr"] {
+            std::fs::write(&path, broken).unwrap();
+            let e = read_json::<serde_json::Value>(&path).unwrap_err();
+            assert!(e.contains("kept: ") && e.contains(&format!("({} bytes)", broken.len())), "{e}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_file_is_replaced_whole_with_its_mode_and_nothing_left_beside_it() {

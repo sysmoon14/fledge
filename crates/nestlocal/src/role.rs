@@ -48,17 +48,18 @@ impl Role {
 
     /// No longer a thermostat, `was` (what its heating was) kept to put back.
     pub fn stop(&self, was: &Map<String, Value>) -> std::io::Result<()> {
-        std::fs::write(&*self.file.lock().unwrap(), Value::Object(was.clone()).to_string())?;
+        crate::durable::replace(&self.file.lock().unwrap(), Value::Object(was.clone()).to_string().as_bytes(), 0o600)?;
         self.acting.store(false, Ordering::Relaxed);
         Ok(())
     }
 
-    /// A thermostat again: what its heating was when it stopped.
+    /// A thermostat again: what its heating was when it stopped. With that
+    /// unreadable it starts all the same, its heating left off.
     pub fn start(&self) -> std::io::Result<Map<String, Value>> {
-        let was = std::fs::read_to_string(&*self.file.lock().unwrap()).ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| match v { Value::Object(m) => Some(m), _ => None })
-            .unwrap_or_default();
+        let was = crate::durable::read_json::<Map<String, Value>>(&self.file.lock().unwrap()).unwrap_or_else(|e| {
+            crate::logf!("role: {e}: what its heating was is lost; it stays off until set");
+            None
+        }).unwrap_or_default();
         match std::fs::remove_file(&*self.file.lock().unwrap()) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
             _ => {}
@@ -92,5 +93,15 @@ pub mod tests {
         assert_eq!(Value::Object(role.start().unwrap()), was);
         assert!(role.acting() && !file.exists());
         assert!(role.start().unwrap().is_empty(), "starting again finds nothing to put back");
+    }
+
+    #[test]
+    fn a_half_written_file_still_starts_it_with_nothing_to_put_back() {
+        let file = temp_file();
+        std::fs::write(&file, r#"{"mode": "he"#).unwrap();
+        let role = Role::at(file.clone());
+        assert!(!role.acting(), "the file being there is the choice, whatever is in it");
+        assert!(role.start().unwrap().is_empty());
+        assert!(role.acting() && !file.exists());
     }
 }
