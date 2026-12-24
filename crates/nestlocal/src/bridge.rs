@@ -88,8 +88,8 @@ const SENSOR_ENTITIES: [(&str, &str); 2] = [("sensor", "external_temperature"), 
 /// What stays announced while the Nest isn't a thermostat (role.rs): what
 /// it senses and what keeps it, besides the motion sensors; nothing that
 /// controls or reports heating.
-const PANEL_ENTITIES: [&str; 24] = ["wwn_boiler_option", "current_temperature", "current_humidity", "backplate_temperature", "battery_level",
-    "rssi", "local_ip", "occupancy", "light_level", "infrared_light", "external_power", "backplate_input_voltage",
+const PANEL_ENTITIES: [&str; 25] = ["wwn_boiler_option", "current_temperature", "current_humidity", "backplate_temperature", "battery_level",
+    "battery_low", "rssi", "local_ip", "occupancy", "light_level", "infrared_light", "external_power", "backplate_input_voltage",
     "temperature_scale", "act_as_thermostat",
     "memory_used", "memory_left", "nest_page_faults", "memory_pressure", "cards_paused", "resume_cards",
     "nest_app_restarts", "nest_app_trouble", "ui_frame_typical", "ui_frame_slowest"];
@@ -126,6 +126,8 @@ pub struct Bridge {
     light: Mutex<crate::telemetry::Light>,
     /// The backplate's power, and what of it went out.
     power: Mutex<crate::telemetry::Power>,
+    /// Whether the battery runs low (battery.rs).
+    battery: Mutex<crate::battery::Battery>,
     /// The Focus card's timer as the UI last told it, for a new connection.
     focus: Mutex<Option<String>>,
     /// Home Assistant's home screen cards (ui/).
@@ -163,6 +165,7 @@ impl Bridge {
             sensors: std::sync::atomic::AtomicBool::new(false),
             light: Default::default(),
             power: Default::default(),
+            battery: Default::default(),
             focus: Mutex::new(None),
             ui: Default::default(),
             updates: OnceLock::new(),
@@ -398,6 +401,22 @@ impl Bridge {
         }
     }
 
+    /// The battery's voltage from motion.rs.
+    pub fn battery(&self, volts: f64) {
+        let low = self.battery.lock().unwrap().logged(volts);
+        if self.battery_is(low, volts) {
+            self.publish_state();
+        }
+    }
+
+    /// Takes the battery turning low or charged, if it did.
+    fn battery_is(&self, low: Option<bool>, volts: f64) -> bool {
+        let Some(low) = low else { return false };
+        logf!("battery: {} at {volts:.2} V", if low { "low: the screen goes dark sooner" } else { "not low" });
+        self.ui.battery(low);
+        true
+    }
+
     /// Connects to the broker, and from then on publishes every change and
     /// takes Home Assistant's commands.
     pub fn run(self: &Arc<Self>, broker: &mqtt::Broker, user: &str, password: &str,
@@ -553,9 +572,14 @@ impl Bridge {
     }
 
     fn changed(&self, o: &Object) {
+        let device = o.key == format!("device.{}", self.serial);
+        if let Some(volts) = number(o.value.get("battery_level")).filter(|_| device) {
+            let low = self.battery.lock().unwrap().reported(volts, crate::sensor::boot_time());
+            self.battery_is(low, volts);
+        }
         self.publish_raw(o);
         self.publish_state();
-        if o.key == format!("device.{}", self.serial) {
+        if device {
             self.keep_farsight();
         }
     }
@@ -607,11 +631,12 @@ impl Bridge {
         self.store.all().into_iter().find(|o| o.key.starts_with("custom_schedule.") && crate::hotwater::is_hot_water(&o.value))
     }
 
-    /// The state, with what no bucket holds: occupancy, the external
-    /// temperature option and the stand-in sensor.
+    /// The state, with what no bucket holds: occupancy, a low battery, the
+    /// external temperature option and the stand-in sensor.
     fn shown(&self, dev: &Fields, sh: &Fields) -> Fields {
         let mut shown = state(dev, sh);
         shown.insert("occupancy".into(), self.occupancy.occupied().into());
+        shown.insert("battery_low".into(), self.battery.lock().unwrap().low().map_or(Value::Null, Value::from));
         shown.insert("act_as_thermostat".into(), self.role.acting().into());
         shown.extend(self.heat_control.shown());
         // What it runs with, or what Home Assistant chose for the next start.
@@ -756,6 +781,12 @@ impl Bridge {
                 fields!{"value_template" => tmpl("temperature_source"), "entity_category" => "diagnostic", "icon" => "mdi:thermometer-lines"});
         }
         sensor(&mut add, "battery_level", "Battery voltage", "V", "voltage", diag());
+        // Unknown ("None") until there are readings enough to say.
+        add("binary_sensor", "battery_low", "Battery low", fields!{
+            "value_template" => "{{ 'None' if value_json.battery_low is none else 'ON' if value_json.battery_low else 'OFF' }}",
+            "device_class" => "battery",
+            "entity_category" => "diagnostic",
+        });
         sensor(&mut add, "rssi", "WiFi signal", "", "", fields!{"entity_category" => "diagnostic", "icon" => "mdi:wifi"});
         add("sensor", "time_to_target", "Time to temperature",
             fields!{"value_template" => tmpl("time_to_target"), "device_class" => "timestamp"});
@@ -1727,6 +1758,27 @@ pub mod tests {
         assert_eq!((&power["state_topic"], &power["device_class"]), (&json!("nestlocal/S/power"), &json!("power")));
         let input = find("/backplate_input_voltage/config");
         assert_eq!((&input["unit_of_measurement"], &input["value_template"]), (&json!("V"), &json!("{{ value_json.input }}")));
+    }
+
+    #[test]
+    fn a_low_battery_shows_from_the_log_or_the_bucket() {
+        for from_log in [true, false] {
+            let b = test_bridge();
+            b.store.merge("shared.S", &fields!{"target_temperature_type" => "heat"}, 0, 0, true);
+            let mut serial = 0;
+            let mut read = |volts: f64| {
+                serial += 1;
+                let (o, _) = b.store.merge("device.S", &fields!{"battery_level" => if from_log { 3.9 } else { volts }, "rssi" => serial}, 0, 0, true);
+                if from_log {
+                    b.battery(volts);
+                }
+                b.changed(&o);
+                let buckets = b.buckets();
+                b.shown(&buckets["device"], &buckets["shared"])["battery_low"].clone()
+            };
+            assert_eq!([3.71, 3.72, 3.73, 3.8, 3.9].map(&mut read), [json!(null), json!(null), json!(true), json!(true), json!(true)], "log {from_log}");
+            assert_eq!([3.91, 3.92].map(&mut read), [json!(true), json!(false)], "log {from_log}");
+        }
     }
 
     #[test]

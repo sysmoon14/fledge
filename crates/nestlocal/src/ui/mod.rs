@@ -130,6 +130,8 @@ pub struct Ui {
     /// how many times it asked to wake it (<base>/set/screen_wake).
     keep_on: std::sync::atomic::AtomicBool,
     wakes: std::sync::atomic::AtomicU64,
+    /// The battery runs low (battery.rs).
+    battery_low: std::sync::atomic::AtomicBool,
     /// Home Assistant's latest notification (<base>/set/alert), counted.
     alert: Mutex<(u64, Option<Alert>)>,
     /// Its latest answer to an alarm command (<base>/set/alarm_result), counted.
@@ -185,6 +187,21 @@ impl Ui {
     /// Keeps the display lit (true) or leaves it to go out as it does.
     pub fn keep_on(&self, on: bool) {
         self.keep_on.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the display is kept lit: as Home Assistant asks, but not on a
+    /// low battery.
+    fn kept_on(&self) -> bool {
+        self.keep_on.load(std::sync::atomic::Ordering::Relaxed) && !self.on_low_battery()
+    }
+
+    /// The battery turned low, or charged again (battery.rs).
+    pub fn battery(&self, low: bool) {
+        self.battery_low.store(low, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn on_low_battery(&self) -> bool {
+        self.battery_low.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Wakes the display onto what it wakes to, as a turn would.
@@ -879,7 +896,8 @@ impl Runtime {
                 logf!("ui: Home Assistant wakes the display");
                 self.machine.wake_up(now, lit, &mut effects);
             }
-            let kept_on = self.ui.keep_on.load(std::sync::atomic::Ordering::Relaxed);
+            self.machine.battery_low = self.ui.on_low_battery();
+            let kept_on = self.ui.kept_on();
             self.machine.keep_on(kept_on, now, lit, &mut effects);
             if kept_on && now.duration_since(self.kept_on) >= Duration::from_secs(4) {
                 // Kept on by Home Assistant: nlclient's display too.

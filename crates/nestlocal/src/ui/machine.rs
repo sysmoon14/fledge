@@ -657,6 +657,10 @@ pub struct Machine {
     /// Home Assistant keeps the screen on (set/screen_on): nothing times out
     /// to black but as it chose for across the room (keep_on).
     pub kept_on: bool,
+    /// The battery runs low (battery.rs): what shows is left alone for
+    /// CARD_IDLE at most, whoever is close, and the Focus card doesn't hold
+    /// the screen.
+    pub battery_low: bool,
     /// What waking shows changed, and the screen hasn't followed yet
     /// (FOLLOW_WAKE); a hand on it drops it.
     wake_moved: bool,
@@ -716,7 +720,7 @@ impl Machine {
             last_keep: None, turn: 0, waking_turn: false, movement: 0, pending: None, last_sent: now, owned: false, held: false,
             lighting: None, was_lit: None, alert: None, alert_until: None, trial: None, ran: None, pictured: None, settings_open: false,
             nest: None, nest_dial: false, set_at: None, menu_stepped: None, dial_offset: 0.0, volume_at: None, fledge: false,
-            rests: false, near_at: None, kept_dark: false, kept_on: false, wake_moved: false, journey: None, cards_settled: true, floor: None, push: None, alarm_states: Default::default(), alarm_takeover: None,
+            rests: false, near_at: None, kept_dark: false, kept_on: false, battery_low: false, wake_moved: false, journey: None, cards_settled: true, floor: None, push: None, alarm_states: Default::default(), alarm_takeover: None,
             alarm_code: None, alarm_arming: None, alarm_wait: None, alarm_note: None, alarm_locked: None,
             settings_unlocked: false, settings_tries: 0, settings_locked: None, settings_note: None,
             alarm_open: Vec::new(), alarm_drawn: None, expected: Vec::new(), reported: Cards::default(), trails: Vec::new(),
@@ -754,9 +758,9 @@ impl Machine {
     }
 
     /// While anything runs on the Focus card and it asks to keep the screen
-    /// on: its place.
+    /// on: its place. Not on a low battery.
     fn focus_keeps(&self) -> Option<usize> {
-        self.focus_card().filter(|(_, card)| card.keep_on && self.focus.leads()).map(|(slot, _)| slot)
+        self.focus_card().filter(|(_, card)| card.keep_on && self.focus.leads() && !self.battery_low).map(|(slot, _)| slot)
     }
 
     /// What waking shows: the Focus card while it leads (a block, or busy
@@ -1123,7 +1127,14 @@ impl Machine {
                 }
                 return;
             }
-            Sensor::Near => self.near_at = Some(now),
+            Sensor::Near => {
+                // On a low battery someone coming close lights it, and
+                // someone staying there doesn't again.
+                let stayed = self.near_at.replace(now).is_some_and(|at| now.duration_since(at) < CARD_IDLE);
+                if self.battery_low && stayed {
+                    return;
+                }
+            }
         }
         if !matches!(self.mode, Mode::Home | Mode::Glance) || self.turn != 0 {
             return;
@@ -3581,11 +3592,13 @@ impl Machine {
             out.push(Effect::KeepAwake);
         }
         // Someone close keeps what shows, as a touch would.
-        let idle = self.near_at.map_or(idle, |at| idle.min(now.duration_since(at)));
+        let idle = self.near_at.filter(|_| !self.battery_low).map_or(idle, |at| idle.min(now.duration_since(at)));
         // Left alone, the screen times out: the cards, or a device opened
         // from them, stay until then (going back is the hand's), and the
         // journey starts again from what waking shows.
         let timeout = self.cards.card_idle().unwrap_or(CARD_IDLE);
+        let camera_timeout = timeout.max(CAMERA_IDLE);
+        let (timeout, camera_timeout) = if self.battery_low { (timeout.min(CARD_IDLE), CARD_IDLE) } else { (timeout, camera_timeout) };
         let urgent = self.alarm_urgent();
         // Kept on with what waking shows for across the room: that stays,
         // but for a camera's full screen, whose pictures don't run all day.
@@ -3602,7 +3615,7 @@ impl Machine {
             Mode::Glance if idle >= GLANCE_IDLE && !self.holds_screen() && !self.kept_on => Some(Mode::Home),
             Mode::Glance | Mode::Alert { .. } => None,
             Mode::Camera { slot } if kept && idle >= CAMERA_IDLE => Some(Mode::Chooser(self.place(Slot::Card(slot)))),
-            Mode::Camera { .. } if idle >= timeout.max(CAMERA_IDLE) => Some(self.left_alone()),
+            Mode::Camera { .. } if idle >= camera_timeout => Some(self.left_alone()),
             Mode::Camera { .. } => None,
             _ if kept => None,
             _ if idle >= timeout => Some(self.left_alone()),
@@ -6100,6 +6113,75 @@ mod tests {
         assert!(matches!(rig.machine.mode, Mode::Chooser(_)) && !rig.machine.backlight_off());
         rig.wait(Duration::from_secs(11));
         assert!(rig.machine.mode == Mode::Home && rig.machine.backlight_off(), "timed out as usual, the backlight off");
+    }
+
+    #[test]
+    fn on_a_low_battery_a_long_time_out_is_a_short_one() {
+        let long = r#"{"cards":[{"kind":"camera","id":"camera.front","name":"Front"},
+            {"kind":"climate","id":"climate.kitchen","name":"Kitchen","target":19,"min":7,"max":30,"step":0.5}],"wake":"chooser","card_idle":600}"#;
+        for (low, stays) in [(false, true), (true, false)] {
+            for camera in [false, true] {
+                let mut rig = Rig::with(Cards::parse(long.as_bytes()).unwrap());
+                rig.machine.battery_low = low;
+                rig.lit = false;
+                rig.press();
+                rig.lit = true;
+                if camera {
+                    rig.turn(CARD_STEP);
+                    rig.press();
+                    assert_eq!(rig.machine.mode, Mode::Camera { slot: 0 });
+                }
+                rig.wait(CARD_IDLE - Duration::from_secs(1));
+                assert_ne!(rig.machine.mode, Mode::Home, "low {low}, camera {camera}");
+                // Someone sitting by it: as a touch, but on a low battery.
+                let mut out = vec![];
+                rig.machine.sensed(Sensor::Near, rig.now, true, &mut out);
+                rig.wait(Duration::from_secs(1));
+                assert_eq!(rig.machine.mode != Mode::Home, stays, "low {low}, camera {camera}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_low_battery_lets_the_focus_card_go_dark_and_charging_brings_its_hold_back() {
+        let mut rig = focus_rig("");
+        let mut out = vec![];
+        rig.machine.focus_order(&Order::parse(b"start").unwrap(), rig.now, &mut out);
+        let kept = rig.machine.focus_keeps();
+        assert!(kept.is_some());
+        rig.wait(Duration::from_secs(60));
+        assert_eq!(rig.machine.mode, Mode::FocusView { slot: 0 });
+        rig.machine.battery_low = true;
+        assert_eq!(rig.machine.focus_keeps(), None);
+        rig.wait(CARD_IDLE);
+        assert_eq!(rig.machine.mode, Mode::Home);
+        assert!(rig.machine.focus.leads(), "the block runs on");
+        rig.machine.battery_low = false;
+        assert_eq!(rig.machine.focus_keeps(), kept);
+        rig.wait(Duration::from_secs(1));
+        assert_eq!(rig.machine.mode, Mode::FocusView { slot: 0 });
+    }
+
+    #[test]
+    fn on_a_low_battery_someone_coming_close_lights_it_and_staying_does_not() {
+        let (mut rig, _) = holding(presence("dark", "wake"));
+        rig.machine.battery_low = true;
+        rig.lit = false;
+        rig.tick();
+        let mut out = vec![];
+        rig.machine.sensed(Sensor::Near, rig.now, false, &mut out);
+        assert!(out.contains(&Effect::WakeDisplay), "coming close");
+        rig.lit = true;
+        for _ in 0..30 {
+            rig.wait(Duration::from_secs(1));
+            rig.machine.sensed(Sensor::Near, rig.now, true, &mut out);
+        }
+        assert_eq!(rig.machine.mode, Mode::Home, "still there, untouched");
+        rig.lit = false;
+        rig.wait(CARD_IDLE);
+        let mut out = vec![];
+        rig.machine.sensed(Sensor::Near, rig.now, false, &mut out);
+        assert!(out.contains(&Effect::WakeDisplay), "gone, and back");
     }
 
     #[test]

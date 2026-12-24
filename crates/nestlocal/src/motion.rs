@@ -21,7 +21,8 @@
 //!   10 mV, vout in mV. Measured on Ben's unit with an 11 V supply on the
 //!   terminals: on, vi 10.97 V and vo 4.64 V; off, vi 0.24-0.33 V and vo
 //!   0.001-0.002 V. vo is the backplate powering the display: all or
-//!   nothing, so it says whether the unit has external power.
+//!   nothing, so it says whether the unit has external power. "vb V", further
+//!   along the "state" line, is the battery (battery.rs).
 //!
 //! - nlclient's event log (occupancy::EVENT_LOG) "RealTimeOccupancy" lines:
 //!   motion too, a line per 30-second slot with some, so possibly late:
@@ -157,6 +158,12 @@ pub fn reading(line: &str) -> Option<Event> {
     }
 }
 
+/// The battery's volts, if a line of nlclient's log gives them.
+fn battery(line: &str) -> Option<f64> {
+    let (_, said) = line.split_once("backplate controller: ")?;
+    said.starts_with("state ").then(|| volts(said, " vb "))?.map(f64::from)
+}
+
 /// Whether a line of nlclient's log says it shows one of its alerts.
 pub fn nest_alert(line: &str) -> bool {
     line.contains("alert manager: showing alert:")
@@ -239,6 +246,9 @@ pub fn start(bridge: Arc<Bridge>) {
             if lines.iter().any(|l| nest_alert(l)) {
                 logf!("motion: the Nest shows an alert");
                 crate::ui::nest_alert();
+            }
+            for volts in lines.iter().filter_map(|l| battery(l)) {
+                bridge.battery(volts);
             }
             let mut light = None;
             let mut power = None;
@@ -330,6 +340,15 @@ mod tests {
             assert_eq!(output >= EXTERNAL_V, external);
         }
         assert_eq!(reading("backplate controller: got power message detect: 1 wire: 2 current: 30mA"), None);
+    }
+
+    #[test]
+    fn the_battery_is_on_the_state_line() {
+        let state = "2026-11-10 11:58:24.600037 09AB01AC36230301 nlclient[31184:bckpla] (2) backplate controller: state 1, flags 14, vi 11.09V, vo 4.636V; px0 0a, vb 3.92V; sw 00/00, p2 00; voc 0.17V; pins 15, wires 15";
+        assert_eq!(battery(state).map(|v| (v * 100.0).round()), Some(392.0));
+        assert_eq!(battery(&state.replace("vb 3.92V", "vb ?")), None);
+        assert_eq!(battery(&state.replace(", vb 3.92V", "")), None);
+        assert_eq!(battery("2026-11-10 11:56:09.893029 09AB01AC36230301 nlclient[31184:bckpla] (2) backplate controller: msg: *HVAC power  vusb 10 vin 1097 vout 4647"), None);
     }
 
     #[test]

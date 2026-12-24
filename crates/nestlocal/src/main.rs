@@ -5,6 +5,7 @@
 #![recursion_limit = "256"]
 
 mod arp;
+mod battery;
 mod bridge;
 mod clock;
 mod cloud;
