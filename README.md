@@ -164,6 +164,14 @@ thermostat. With MQTT or Matter, the thermostat reaches the broker or the
 controller over Wi-Fi, joined from its own menu (Settings → Network); the
 network doesn't need internet access.
 
+Asleep, the thermostat wakes for each message from the broker, and sleeps again
+as soon as it has dealt with it: after 1 to 3 seconds (always 3 with Matter or
+Zigbee on). To hold it awake the full 3 seconds on every wake, as older versions
+did, add `-full-wake-hold` to nestlocal's options on the unit
+(`/etc/nestlocal/options`, over SSH) and reboot it. Take it out again before
+going back to a version older than v0.15: those don't start with an option they
+don't know.
+
 ### Tested firmware
 
 | Device | Nest firmware |

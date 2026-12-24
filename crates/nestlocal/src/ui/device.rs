@@ -158,6 +158,7 @@ fn nlclient_private() -> bool {
 
 /// Asks nlclient to light its display (custom_screen.c's keeper).
 pub fn wake_display() {
+    crate::wake::work();
     if let Err(e) = crate::settings_ui::publish("display.wake", b"") {
         crate::logf!("ui: display.wake: {e}");
     }

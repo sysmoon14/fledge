@@ -9,7 +9,7 @@
 //! the bridge publishes its whole state again.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, BytesMut};
@@ -105,6 +105,7 @@ pub struct Client {
     connected: Arc<AtomicBool>,
     sent: Arc<AtomicU64>,
     heard: Arc<AtomicU64>,
+    read: Arc<Mutex<Option<Instant>>>,
     pinged: Arc<AtomicU64>,
     awake: Arc<AtomicBool>,
     dial_now: Arc<Notify>,
@@ -117,7 +118,7 @@ pub struct Client {
 struct Stats {
     connects: AtomicU64,
     /// Why the last session ended, or the last dial failed.
-    last_end: std::sync::Mutex<Option<String>>,
+    last_end: Mutex<Option<String>>,
 }
 
 pub struct Connection {
@@ -130,6 +131,9 @@ pub struct Connection {
     sent: Arc<AtomicU64>,
     /// When the last packet came from the broker, in Unix seconds.
     heard: Arc<AtomicU64>,
+    /// When anything last came from it, on the clock that stops while the
+    /// unit sleeps.
+    read: Arc<Mutex<Option<Instant>>>,
     /// When a ping from woke went out, in Unix seconds, until a packet comes
     /// back; 0 when none is outstanding.
     pinged: Arc<AtomicU64>,
@@ -156,12 +160,13 @@ impl Client {
         let connected = Arc::new(AtomicBool::new(false));
         let sent = Arc::new(AtomicU64::new(0));
         let heard = Arc::new(AtomicU64::new(0));
+        let read = Arc::new(Mutex::new(None));
         let pinged = Arc::new(AtomicU64::new(0));
         let awake = Arc::new(AtomicBool::new(false));
         let dial_now = Arc::new(Notify::new());
         let stats = Arc::new(Stats::default());
-        (Client { tx, connected: connected.clone(), sent: sent.clone(), heard: heard.clone(), pinged: pinged.clone(), awake: awake.clone(), dial_now: dial_now.clone(), stats: stats.clone() },
-         Connection { broker, options, rx, connected, sent, heard, pinged, awake, dial_now, stats, redial: false })
+        (Client { tx, connected: connected.clone(), sent: sent.clone(), heard: heard.clone(), read: read.clone(), pinged: pinged.clone(), awake: awake.clone(), dial_now: dial_now.clone(), stats: stats.clone() },
+         Connection { broker, options, rx, connected, sent, heard, read, pinged, awake, dial_now, stats, redial: false })
     }
 
     pub fn is_connected(&self) -> bool {
@@ -171,6 +176,17 @@ impl Client {
     /// Whether the connection needs the unit awake for now (wake.rs).
     pub fn holds_awake(&self) -> bool {
         self.awake.load(Ordering::Relaxed)
+    }
+
+    /// How long since anything came from the broker, in time awake; None when
+    /// nothing has yet.
+    pub fn quiet(&self) -> Option<Duration> {
+        self.read.lock().unwrap().map(|at| at.elapsed())
+    }
+
+    /// Whether anything asked of the connection is still to be written to it.
+    pub fn queued(&self) -> bool {
+        self.tx.capacity() < self.tx.max_capacity()
     }
 
     /// Connections made again since nestlocal started, and why the last
@@ -287,6 +303,7 @@ impl Connection {
             _ => return Err(std::io::Error::other("expected CONNACK")),
         }
         self.heard.store(unix_now(), Ordering::Relaxed);
+        *self.read.lock().unwrap() = Some(Instant::now());
         self.connected.store(true, Ordering::Relaxed);
         self.awake.store(false, Ordering::Relaxed);
         self.stats.connects.fetch_add(1, Ordering::Relaxed);
@@ -328,6 +345,7 @@ impl Connection {
                     if read? == 0 {
                         return Err(std::io::Error::other("connection closed by the broker"));
                     }
+                    *self.read.lock().unwrap() = Some(Instant::now());
                     while let Some((header, body)) = split_packet(&mut buf)? {
                         awaiting_pong = false;
                         self.heard.store(unix_now(), Ordering::Relaxed);
@@ -772,6 +790,28 @@ pub mod tests {
         client.woke();
         assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(), "no redial");
         assert!(client.is_connected());
+    }
+
+    #[tokio::test]
+    async fn the_connection_says_what_is_left_to_send_and_how_long_the_broker_is_quiet() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, conn) = connection(listener.local_addr().unwrap().port());
+        assert_eq!((client.quiet(), client.queued()), (None, false));
+        tokio::spawn(conn.run(Arc::new(Recorder::default())));
+        let mut buf = BytesMut::new();
+        let mut broker = accept(&listener, &mut buf).await;
+        until_connected(&client).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(client.quiet().unwrap() >= Duration::from_millis(50));
+
+        client.publish("t", b"x", 0, false);
+        assert!(client.queued(), "not written yet");
+        assert_eq!(next_packet(&mut broker, &mut buf).await.unwrap().0, 0x30);
+        assert!(!client.queued());
+        // Part of a packet is the broker talking too.
+        broker.write_all(&[0x30, 5, 0]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(client.quiet().unwrap() < Duration::from_millis(50));
     }
 
     #[tokio::test]

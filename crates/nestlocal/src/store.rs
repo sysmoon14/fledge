@@ -140,6 +140,9 @@ impl Store {
         };
         if changed {
             self.dirty.notify_one();
+            if !from_device {
+                crate::wake::work();
+            }
             for sub in subs {
                 let _ = sub.try_send(vec![object.clone()]);
             }
@@ -185,6 +188,7 @@ impl Store {
             (object, inner.subs.values().cloned().collect::<Vec<_>>())
         };
         self.dirty.notify_one();
+        crate::wake::work();
         for sub in subs {
             let _ = sub.try_send(vec![object.clone()]);
         }

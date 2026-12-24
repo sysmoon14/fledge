@@ -20,6 +20,7 @@ const FLAGS: &[(&str, Kind, &str, &str)] = &[
     ("external-temperature", Kind::Bool, "false", "regulate from an external thermometer's readings, as a Nest Temperature Sensor nlclient hears (sensor/); gen 3 only"),
     ("external-temperature-store", Kind::Text, "/media/data/nestlocal-sensor.json", "where the stand-in sensor's identity is kept"),
     ("external-temperature-timeout", Kind::Duration, "30m", "how long the last reading counts; nlclient goes back to the backplate about 11.5 minutes after that"),
+    ("full-wake-hold", Kind::Bool, "false", "hold the unit awake for 3 s on each wake, not only until the wake's work is done (wake.rs)"),
     ("hold", Kind::Duration, "290s", "how long an idle subscribe is held"),
     ("hold-awake", Kind::Duration, "0", "only hold the unit awake this long, then exit (nestlocal.init, while it tries an update); 0 for the service"),
     ("key", Kind::Text, "/etc/nestlocal/server.key", "TLS key"),
@@ -60,6 +61,7 @@ pub struct Config {
     pub external_temperature: bool,
     pub external_temperature_store: String,
     pub external_temperature_timeout: Duration,
+    pub full_wake_hold: bool,
     pub hold: Duration,
     pub key: String,
     pub language: String,
@@ -232,6 +234,7 @@ pub fn parse(args: &[String]) -> Result<Config, Option<String>> {
         external_temperature: flag("external-temperature"),
         external_temperature_store: get("external-temperature-store"),
         external_temperature_timeout: duration("external-temperature-timeout"),
+        full_wake_hold: flag("full-wake-hold"),
         hold: duration("hold"),
         key: get("key"),
         language: get("language"),
@@ -278,9 +281,10 @@ mod tests {
     fn the_options_unfr0zen_writes() {
         let c = parse(&args("-syslog -mqtt tcp://broker:8883 -mqtt-user u -mqtt-password-file \
             /etc/nestlocal/mqtt.password -mqtt-tls -mqtt-ca /etc/nestlocal/mqtt-ca.pem")).ok().unwrap();
-        assert!(c.syslog && c.mqtt_tls && !c.verbose && !c.doom);
+        assert!(c.syslog && c.mqtt_tls && !c.verbose && !c.doom && !c.full_wake_hold);
         assert_eq!((c.mqtt.as_str(), c.mqtt_user.as_str()), ("tcp://broker:8883", "u"));
         assert!(parse(&args("-mqtt= -doom")).ok().unwrap().doom);
+        assert!(parse(&args("-syslog -full-wake-hold")).ok().unwrap().full_wake_hold);
         assert_eq!(c.mqtt_ca, "/etc/nestlocal/mqtt-ca.pem");
         assert_eq!((c.hold, c.stale, c.listen.as_str()), (Duration::from_secs(290), Duration::from_secs(300), "127.0.0.1:443"));
     }

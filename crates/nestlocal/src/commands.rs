@@ -47,6 +47,15 @@ fn heats(name: &str, arg: &str) -> bool {
     }
 }
 
+/// Whether a command may light the screen, or change what a lit one shows,
+/// without a bucket change: the unit stays awake for the UI and nlclient to
+/// see to it (wake.rs). The cards' states (ui) aren't among them: most come
+/// to a dark screen, and one that lights it says so itself
+/// (ui::device::wake_display).
+fn lights(name: &str) -> bool {
+    matches!(name, "screen_wake" | "screen_on" | "alert" | "focus" | "alarm_result" | "glance_try")
+}
+
 /// Whether a command would move the target or mode away from what Home
 /// Assistant's Call for heat asked (demand.rs).
 fn steers(name: &str, arg: &str) -> bool {
@@ -104,6 +113,9 @@ impl Bridge {
     /// bucket, which then reaches nlclient on its held subscribe.
     pub fn command(&self, topic: &str, payload: &[u8]) {
         let name = topic.strip_prefix(&format!("{}/set/", self.base)).unwrap_or(topic);
+        if lights(name) {
+            crate::wake::work();
+        }
         if name == "stay_awake" {
             let arg = String::from_utf8_lossy(payload);
             match arg.trim().parse::<u64>().map_err(|e| e.to_string()).and_then(|s| crate::wake::stay_awake(s).map(|()| s)) {

@@ -497,9 +497,11 @@ impl Bridge {
         self.tick_heat_control(now, at);
     }
 
-    /// Whether the connection needs the unit awake for now (wake.rs).
-    pub fn holds_awake(&self) -> bool {
-        self.mqtt.get().is_some_and(mqtt::Client::holds_awake)
+    /// What the connection has left to do before the unit sleeps (wake.rs).
+    pub fn broker(&self) -> crate::wake::Broker {
+        self.mqtt.get().map_or_else(Default::default, |c| crate::wake::Broker {
+            waiting: c.holds_awake(), quiet: c.quiet(), queued: c.queued(),
+        })
     }
 
     fn publish_availability(&self, alive: bool) {

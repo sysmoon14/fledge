@@ -225,6 +225,8 @@ impl Sensor {
             state.reading = Some((tenths, boot_time()));
             state.pending = true;
         }
+        // nlclient has a beacon to hear.
+        crate::wake::work();
         if let Some(notify) = self.notify.get() {
             notify();
         }

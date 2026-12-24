@@ -303,10 +303,10 @@ async fn run(config: flags::Config) {
     }
     if !config.wake_iface.is_empty() {
         let bridge = bridge.clone().filter(|_| broker_port.is_some());
-        let holding = bridge.clone();
-        wake::start(broker_port, config.matter, config.zigbee, config.wake_iface.clone(),
+        let broker = bridge.clone();
+        wake::start(broker_port, config.matter, config.zigbee, config.wake_iface.clone(), config.full_wake_hold,
                     move || if let Some(bridge) = &bridge { bridge.woke() },
-                    move || holding.as_ref().is_some_and(|bridge| bridge.holds_awake()));
+                    move || broker.as_ref().map(|bridge| bridge.broker()).unwrap_or_default());
     }
     let (language, from) = locale::start(&config.language, &config.settings);
     logf!("nestlocal: the screen's language is {language} ({from})");

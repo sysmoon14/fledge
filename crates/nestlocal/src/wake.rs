@@ -23,11 +23,18 @@
 //! - it is a sleep entity (RegisterEntity): before each sleep nlsleepd calls
 //!   RequestSleep, and nestlocal reports its connection then; after each wake
 //!   it calls WakeUp and counts nestlocal as holding the unit awake until it
-//!   calls ReleaseResource, which nestlocal does after a few seconds: time
-//!   for nlclient to fetch a change and for the answers to go out. Each wake
+//!   calls ReleaseResource, which nestlocal does once the wake's work is
+//!   done (released): between WAKE_FLOOR and WAKE_HOLD after it. Each wake
 //!   also lets the bridge send to the broker if its keepalive is due, and
 //!   the unit stays awake while the connection waits on the broker: a
 //!   ping's answer, a dial (mqtt.rs).
+//!
+//! Most wakes are a message from the broker that asks nothing of nlclient
+//! (a card's state, for a dark screen), done in milliseconds. A wake is
+//! held for the whole WAKE_HOLD where nestlocal can't tell that it's done:
+//! with something for nlclient to fetch or light (work), with Matter or
+//! Zigbee on, whose exchanges nothing here follows, with a broker connection
+//! /proc/net/tcp doesn't list (IPv6), and with the -full-wake-hold option.
 //!
 //! svcConnected stays 0: with it 1 the chip also keeps the connection alive
 //! with TCP keepalives, and the gen 2, whose nlscpm works the same way, never
@@ -65,7 +72,7 @@
 
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::logf;
 
@@ -88,8 +95,19 @@ const HEADER_LEN: usize = 40;
 /// RequestSleep waits this long before reporting, so that a report nlclient
 /// sends as it is asked comes first.
 const REPORT_DELAY: Duration = Duration::from_millis(300);
-/// WakeUp holds the unit awake this long: a message's round trips.
+/// WakeUp holds the unit awake at most this long: a message's round trips,
+/// and time for nlclient to fetch a change.
 const WAKE_HOLD: Duration = Duration::from_secs(3);
+/// And at least this long, however little there was to do: the UI looks for
+/// news every 250 ms with the screen dark, nlclient's log is read every 300.
+const WAKE_FLOOR: Duration = Duration::from_secs(1);
+/// With nothing from the broker for this long, it has said what it had to.
+const BROKER_QUIET: Duration = Duration::from_millis(300);
+/// How often a wake past WAKE_FLOOR is looked at again.
+const RELEASE_POLL: Duration = Duration::from_millis(100);
+/// WakeUp's hold with Thread, whose own daemon keeps the unit awake for its
+/// radio (thread_sleep.rs).
+const THREAD_HOLD: Duration = Duration::from_millis(100);
 /// nlsleepd answers at once; one it drops must not hang the loop.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Touched by utils/push-over-ssh.sh while it works on the unit.
@@ -190,6 +208,21 @@ fn hex_addr(s: &str) -> Option<([u8; 4], u16)> {
     Some((ip, u16::from_str_radix(port, 16).ok()?))
 }
 
+/// The bytes sent to `port` and not acknowledged yet, over the established
+/// connections to it in /proc/net/tcp's text (the first half of tx_queue:
+/// rx_queue, in hex: what the kernel holds until it is acknowledged). None
+/// with no such connection.
+fn unacked(table: &str, port: u16) -> Option<u64> {
+    table.lines().skip(1).filter_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 5 || fields[3] != "01" || hex_addr(fields[2])?.1 != port {
+            return None;
+        }
+        // A row that doesn't read as expected counts as unacknowledged.
+        Some(fields[4].split_once(':').and_then(|(tx, _)| u64::from_str_radix(tx, 16).ok()).unwrap_or(u64::MAX))
+    }).reduce(u64::saturating_add)
+}
+
 /// The first established connection to `port` in /proc/net/tcp's text.
 fn broker_conn(table: &str, port: u16) -> Option<TcpConn> {
     table.lines().skip(1).find_map(|line| {
@@ -256,26 +289,91 @@ impl Wake {
 /// Starts waking the unit for the broker on `broker_port`, if any, watching
 /// `iface`, registering UDP wake filters if `matter`, and keeping it awake while
 /// the Zigbee radio has something to say if `zigbee`; `on_wake` runs on each
-/// wake, before the hold, and the unit stays awake while `holding` says so.
-pub fn start(broker_port: Option<u16>, matter: bool, zigbee: bool, iface: String,
-             on_wake: impl Fn() + Send + Sync + 'static, holding: impl Fn() -> bool + Send + Sync + 'static) {
+/// wake, before the hold, and `broker` says what its connection has left to
+/// do. With `full_hold` each wake is held for WAKE_HOLD (-full-wake-hold).
+pub fn start(broker_port: Option<u16>, matter: bool, zigbee: bool, iface: String, full_hold: bool,
+             on_wake: impl Fn() + Send + Sync + 'static, broker: impl Fn() -> Broker + Send + Sync + 'static) {
     if broker_port.is_none() && !matter && !zigbee {
         return;
+    }
+    if full_hold {
+        logf!("wake: each wake is held for {} s (-full-wake-hold)", WAKE_HOLD.as_secs());
     }
     let wake = broker_port.map(|port| Arc::new(Wake::new(port)));
     if let Some(wake) = &wake {
         capture::start(iface.clone(), wake.clone());
     }
-    let _ = HOLDING.set(Box::new(holding));
+    // Matter's and Zigbee's exchanges aren't followed here: theirs get it all.
+    let port = broker_port.filter(|_| !full_hold && !matter && !zigbee);
+    let _ = CONNECTION.set(Connection { early: port, broker: Box::new(broker) });
     tokio::spawn(run(wake, matter, zigbee, iface, Arc::new(on_wake)));
 }
 
-/// What else holds the unit awake: the MQTT connection, for now (start).
-type Holding = Box<dyn Fn() -> bool + Send + Sync>;
-static HOLDING: std::sync::OnceLock<Holding> = std::sync::OnceLock::new();
+/// What the MQTT connection has left to do before the unit may sleep.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Broker {
+    /// It waits on the broker: a ping's answer, a dial.
+    pub waiting: bool,
+    /// How long since anything came from the broker, in time awake; None
+    /// when nothing has.
+    pub quiet: Option<Duration>,
+    /// Something is still to be written to its socket.
+    pub queued: bool,
+}
+
+struct Connection {
+    /// The broker's port, where a wake may be let go before WAKE_HOLD.
+    early: Option<u16>,
+    broker: Box<dyn Fn() -> Broker + Send + Sync>,
+}
+static CONNECTION: std::sync::OnceLock<Connection> = std::sync::OnceLock::new();
 
 fn holding() -> bool {
-    HOLDING.get().is_some_and(|holding| holding())
+    CONNECTION.get().is_some_and(|c| (c.broker)().waiting)
+}
+
+/// When nlclient was last given something to do, on the clock that stops
+/// while the unit sleeps.
+static WORK: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// nlclient has something to do now: a bucket change to fetch, its display
+/// to light, a reading to hear. A wake is held for WAKE_HOLD for it.
+pub fn work() {
+    *WORK.lock().unwrap() = Some(Instant::now());
+}
+
+/// A wake's hold as it stands (released).
+#[derive(Clone, Copy, Debug)]
+struct Hold {
+    /// Since the wake, or since the unit was last needed awake outright.
+    since: Duration,
+    /// The wake may be let go before WAKE_HOLD.
+    early: bool,
+    /// Thread is on.
+    thread: bool,
+    /// Since nlclient was last given something to do, if ever.
+    work: Option<Duration>,
+    /// set/stay_awake or a push over SSH holds the unit.
+    pushed: bool,
+    broker: Broker,
+    /// Bytes the broker has yet to acknowledge; None if that can't be told.
+    unacked: Option<u64>,
+}
+
+/// Whether a wake's work is done, and the unit may sleep again.
+fn released(hold: &Hold) -> bool {
+    if hold.since >= WAKE_HOLD {
+        return true;
+    }
+    if hold.work.is_some_and(|ago| ago < WAKE_HOLD) {
+        return false;
+    }
+    if hold.thread {
+        return hold.since >= THREAD_HOLD;
+    }
+    hold.early && hold.since >= WAKE_FLOOR && !hold.pushed
+        && !hold.broker.queued && hold.unacked == Some(0)
+        && hold.broker.quiet.is_none_or(|quiet| quiet >= BROKER_QUIET)
 }
 
 /// Serves the sniffer and the sleep entity and keeps the registration up;
@@ -416,13 +514,33 @@ fn held(touched: SystemTime, now: SystemTime) -> bool {
     }
 }
 
+/// Lets the unit sleep again once a wake's work is done (released), and
+/// nothing needs it awake outright.
 fn release_when_idle(bus: zbus::Connection, matter: bool, ready: Arc<AtomicBool>) {
+    let mut from = Instant::now();
     tokio::spawn(async move {
+        let on_thread = || std::path::Path::new("/sys/class/net/thread0").exists();
+        let mut pause = if on_thread() { THREAD_HOLD } else { WAKE_FLOOR };
         loop {
-            let hold = if std::path::Path::new("/sys/class/net/thread0").exists() { Duration::from_millis(100) } else { WAKE_HOLD };
-            tokio::time::sleep(hold).await;
+            tokio::time::sleep(pause).await;
+            pause = RELEASE_POLL;
             if !ready.load(Ordering::SeqCst) { return; }
-            if !sleep_blocked(matter, true, crate::matter::sleep_blocked()) && !holding() {
+            if sleep_blocked(matter, true, crate::matter::sleep_blocked()) || holding() {
+                from = Instant::now();
+                continue;
+            }
+            let connection = CONNECTION.get();
+            let early = connection.and_then(|c| c.early);
+            let hold = Hold {
+                since: from.elapsed(),
+                early: early.is_some(),
+                thread: on_thread(),
+                work: WORK.lock().unwrap().map(|at| at.elapsed()),
+                pushed: push_holds_awake(),
+                broker: connection.map(|c| (c.broker)()).unwrap_or_default(),
+                unacked: early.and_then(|port| unacked(&std::fs::read_to_string("/proc/net/tcp").unwrap_or_default(), port)),
+            };
+            if released(&hold) {
                 release(&bus).await;
                 return;
             }
@@ -625,6 +743,41 @@ mod tests {
         assert!(!sleep_blocked(false, false, true));
     }
 
+    const MS: Duration = Duration::from_millis(1);
+
+    /// A wake whose message came, was answered and acknowledged a while ago.
+    const DONE: Hold = Hold {
+        since: Duration::ZERO, early: true, thread: false, work: None, pushed: false,
+        broker: Broker { waiting: false, quiet: Some(Duration::from_millis(900)), queued: false }, unacked: Some(0),
+    };
+
+    #[test]
+    fn a_wake_is_let_go_once_its_work_is_done() {
+        let quiet = |ms: u32| Broker { quiet: Some(MS * ms), ..Default::default() };
+        // What the wake is like, and from when after it the unit may sleep.
+        let cases: [(&str, u32, Hold); 13] = [
+            ("answered, and quiet since", 1000, DONE),
+            ("nothing heard: the unit's own timer", 1000, Hold { broker: Broker::default(), ..DONE }),
+            ("the broker just said something", 3000, Hold { broker: quiet(299), ..DONE }),
+            ("the broker quiet for long enough", 1000, Hold { broker: quiet(300), ..DONE }),
+            ("something still to send", 3000, Hold { broker: Broker { queued: true, ..quiet(900) }, ..DONE }),
+            ("sent and not acknowledged", 3000, Hold { unacked: Some(1), ..DONE }),
+            ("no telling what is acknowledged", 3000, Hold { unacked: None, ..DONE }),
+            ("a change for nlclient", 3000, Hold { work: Some(MS * 2999), ..DONE }),
+            ("a change it has had time for", 1000, Hold { work: Some(MS * 3000), ..DONE }),
+            ("a push over SSH", 3000, Hold { pushed: true, ..DONE }),
+            ("Matter, Zigbee or -full-wake-hold", 3000, Hold { early: false, ..DONE }),
+            ("Thread keeps its own hold", 100, Hold { thread: true, early: false, unacked: None, ..DONE }),
+            ("a change for nlclient with Thread", 3000, Hold { thread: true, early: false, work: Some(MS), ..DONE }),
+        ];
+        for (what, from, hold) in cases {
+            for since in [0, 99, 100, 999, 1000, 1500, 2999, 3000, 10_000] {
+                let hold = Hold { since: MS * since, ..hold };
+                assert_eq!(released(&hold), since >= from, "{what}: {since} ms after the wake");
+            }
+        }
+    }
+
     #[test]
     fn stay_awake_holds_only_until_its_end_and_never_too_far_off() {
         assert!(staying_awake(1_000 + 600, 1_000));
@@ -663,6 +816,21 @@ mod tests {
    2: 2A00000A:D431 0F00000A:075B 01 00000000:00000000 00:00000000 00000000     0        0 5120 1
    3: 0100007F:01BB 0100007F:9A10 01 00000000:00000000 00:00000000 00000000     0        0 5200 1
 ";
+
+    #[test]
+    fn unacknowledged_bytes_are_the_brokers_connections_send_queues() {
+        let row = |port: &str, state: &str, queues: &str| {
+            format!("   2: 2A00000A:D431 0F00000A:{port} {state} {queues} 01:00000014 00000000     0        0 5120 2\n")
+        };
+        let table = |rows: &[String]| format!("  sl  local_address rem_address   st tx_queue rx_queue\n{}", rows.concat());
+        assert_eq!(unacked(TABLE, 1883), Some(0));
+        assert_eq!(unacked(TABLE, 8883), None, "no connection to it");
+        assert_eq!(unacked("", 1883), None);
+        assert_eq!(unacked(&table(&[row("075B", "01", "0000012C:00000005")]), 1883), Some(300), "not what is unread");
+        assert_eq!(unacked(&table(&[row("075B", "01", "00000000:00000000"), row("075B", "01", "00000010:00000000")]), 1883), Some(16));
+        assert_eq!(unacked(&table(&[row("075B", "04", "00000010:00000000"), row("01BB", "01", "00000010:00000000")]), 1883), None);
+        assert_eq!(unacked(&table(&[row("075B", "01", "?")]), 1883), Some(u64::MAX), "not taken for none");
+    }
 
     /// A packet from 10.0.0.15:1883 to port 54321, with TCP header and data.
     fn packet(from_port: u16, to_port: u16) -> Vec<u8> {
