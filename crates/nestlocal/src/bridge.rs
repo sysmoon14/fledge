@@ -7,7 +7,10 @@
 //!   <prefix>/<serial>/availability     online while nlclient calls in and the
 //!                                      broker has nestlocal, else offline
 //!                                      (retained, will)
-//!   <prefix>/<serial>/state            the computed state (retained)
+//!   <prefix>/<serial>/state            the computed state (retained): the
+//!                                      buckets' fields, and nestlocal's own,
+//!                                      as battery_low (battery.rs) and
+//!                                      temperature_offset (offset.rs)
 //!   <prefix>/<serial>/raw/<bucket>     each bucket, whole (retained)
 //!   <prefix>/<serial>/heating_times    the heating schedule, by day (retained)
 //!   <prefix>/<serial>/hot_water_times  the hot water schedule, by day (retained)
@@ -49,7 +52,8 @@
 //!   <prefix>/<serial>/set/call_for_heat
 //!                                      Home Assistant's ask: {"heat": true,
 //!                                      "lease": 600, "rooms": [...]}, or
-//!                                      ON/OFF (demand.rs)
+//!                                      ON/OFF, renewed every 4 minutes
+//!                                      (demand.rs)
 //!   <prefix>/<serial>/set/call_for_hot_water
 //!                                      ON, OFF or {"on": true, "lease": 600}:
 //!                                      the boost runs on while asked

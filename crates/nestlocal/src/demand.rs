@@ -9,8 +9,9 @@
 //!                      restarts
 //!   set/call_for_heat  {"heat": true, "lease": 600, "rooms": ["Office"]},
 //!                      or ON/OFF with the default lease. The Fledge
-//!                      integration sends it again every minute while heat
-//!                      is wanted, and while it isn't.
+//!                      integration sends it again every 4 minutes while
+//!                      heat is wanted, and while it isn't: one may be lost
+//!                      without the lease running out.
 //!
 //! An ask holds for its lease. While one holds, the Nest's schedule is moved
 //! aside into this module's file, with learning (or it would learn a
