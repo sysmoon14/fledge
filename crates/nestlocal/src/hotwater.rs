@@ -158,9 +158,10 @@ pub fn write(bucket: &Fields, arg: &str, now: i64) -> Result<Fields, String> {
 ///   set/call_for_hot_water  ON, OFF or {"on": true, "lease": 600}
 ///
 /// ON moves the boost's end to `lease` seconds from now; the Fledge
-/// integration sends it again every minute while its switch is on, and it
-/// is written only once less than half the lease is left, so the boost
-/// runs on with no gap and no bucket write a minute. If the asks stop
+/// integration sends it again every 2 minutes while its switch is on, and
+/// it is written once less than two thirds of the lease are left: not at
+/// every ask, and early enough that one lost leaves no gap in the boost,
+/// even from a sender that asks every 4 minutes. If the asks stop
 /// (Home Assistant, the broker or the network gone) the boost simply runs
 /// out: the Nest's own timer is the safety net, and its schedule carries
 /// on as before. A longer boost already running is left as it is. OFF
@@ -207,7 +208,7 @@ impl Ask {
         if !self.on {
             return (end > now).then_some(0);
         }
-        (end < now + self.lease / 2).then_some(now + self.lease)
+        (end < now + self.lease * 2 / 3).then_some(now + self.lease)
     }
 }
 
@@ -276,10 +277,28 @@ mod tests {
         assert_eq!(on.boost_end(0, now), Some(now + 600), "no boost: one to the lease's end");
         assert_eq!(on.boost_end(now - 5, now), Some(now + 600), "one that ended");
         assert_eq!(on.boost_end(now + 540, now), None, "asked a minute ago: left as it is");
-        assert_eq!(on.boost_end(now + 299, now), Some(now + 600), "under half the lease left: moved on");
+        assert_eq!(on.boost_end(now + 400, now), None);
+        assert_eq!(on.boost_end(now + 399, now), Some(now + 600), "under two thirds of the lease left: moved on");
         assert_eq!(on.boost_end(now + 7200, now), None, "a longer boost from the Nest stands");
         let off = Ask { on: false, lease: 600 };
         assert_eq!(off.boost_end(now + 300, now), Some(0), "off ends the boost");
         assert_eq!(off.boost_end(0, now), None, "none to end");
+    }
+
+    #[test]
+    fn asked_every_2_or_4_minutes_the_boost_has_no_gap_with_any_one_ask_lost() {
+        let on = Ask { on: true, lease: LEASE };
+        for every in [120, 240] {
+            for lost in 1..20 {
+                let mut end = 0;
+                for n in 0..20 {
+                    let now = 1_000_000 + n * every;
+                    assert!(n == 0 || end > now, "every {every} s, ask {lost} lost: the boost ended before ask {n}");
+                    if n != lost {
+                        end = on.boost_end(end, now).unwrap_or(end);
+                    }
+                }
+            }
+        }
     }
 }
