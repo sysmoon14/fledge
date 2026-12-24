@@ -31,6 +31,40 @@ pub const SLOW: Duration = Duration::from_millis(700);
 /// enough to see it go.
 pub const SWEEP: Duration = Duration::from_millis(900);
 
+/// A movement the hand is ahead of is over this soon: a few frames, so it
+/// still reads as one screen giving way to the next.
+pub const HURRY: Duration = Duration::from_millis(100);
+
+/// How far along a movement is, as long as it takes; hurried (the hand is
+/// already on what it leads to), there within HURRY.
+pub struct Pace {
+    length: Duration,
+    /// Since when it's hurried, and how far along it was then.
+    hurried: Option<(Duration, f32)>,
+}
+
+impl Pace {
+    pub fn new(length: Duration) -> Pace {
+        Pace { length, hurried: None }
+    }
+
+    /// How far along (0 to 1) it is, `elapsed` after it began.
+    pub fn at(&self, elapsed: Duration) -> f32 {
+        let unhurried = elapsed.as_secs_f32() / self.length.as_secs_f32().max(1e-3);
+        let hurried = self.hurried.map_or(0.0, |(since, from)| {
+            from + (1.0 - from) * elapsed.saturating_sub(since).as_secs_f32() / HURRY.as_secs_f32()
+        });
+        unhurried.max(hurried).min(1.0)
+    }
+
+    /// Hurries it from here, `elapsed` after it began; once is enough.
+    pub fn hurry(&mut self, elapsed: Duration) {
+        if self.hurried.is_none() {
+            self.hurried = Some((elapsed, self.at(elapsed)));
+        }
+    }
+}
+
 /// The one curve: a gentle start and a soft landing (CSS's
 /// cubic-bezier(.4, 0, .2, 1)), `t` and the result 0 to 1.
 pub fn curve(t: f32) -> f32 {
@@ -341,6 +375,21 @@ mod tests {
         assert!(curve(0.1) < 0.1, "a gentle start: {}", curve(0.1));
         assert!(curve(0.5) > 0.6, "most of the way by half time: {}", curve(0.5));
         assert!((0..100).all(|i| curve(i as f32 / 100.0) <= curve((i + 1) as f32 / 100.0)), "only forwards");
+    }
+
+    #[test]
+    fn a_movement_the_hand_is_ahead_of_is_over_within_a_few_frames() {
+        let ms = Duration::from_millis;
+        let mut pace = Pace::new(SLOW);
+        assert_eq!((pace.at(ms(0)), pace.at(ms(350)), pace.at(ms(700)), pace.at(ms(900))), (0.0, 0.5, 1.0, 1.0));
+        pace.hurry(ms(350));
+        assert_eq!(pace.at(ms(350)), 0.5, "on from where it was: no jump");
+        assert!((pace.at(ms(400)) - 0.75).abs() < 1e-3);
+        pace.hurry(ms(400));
+        assert_eq!(pace.at(ms(450)), 1.0, "hurried again, no later");
+        let mut late = Pace::new(FAST);
+        late.hurry(ms(245));
+        assert_eq!(late.at(ms(250)), 1.0, "never longer than it would have been");
     }
 
     #[test]

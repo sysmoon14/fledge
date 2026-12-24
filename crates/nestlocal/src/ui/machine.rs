@@ -1579,6 +1579,12 @@ impl Machine {
         }
     }
 
+    /// Whether the turn that woke the display still goes on, and moves
+    /// nothing until the hand pauses (wake_by).
+    pub fn waking_turn(&self) -> bool {
+        self.waking_turn
+    }
+
     fn wake(&mut self, out: &mut Vec<Effect>) {
         self.woke = true;
         self.show_wake(out);

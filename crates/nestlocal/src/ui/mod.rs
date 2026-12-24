@@ -546,6 +546,9 @@ struct Runtime {
     /// The screen lit while the button is down (D2): drawn whole again as
     /// it comes up.
     press_lit: bool,
+    /// What the hand did while a movement ran (transit, zoom_in), and when,
+    /// for the loop to act on.
+    early: Vec<(Instant, device::Event)>,
     /// How long this turn of the loop's movements ran, their frames counted
     /// one by one, and where the time before them went (prof).
     moved: Duration,
@@ -702,6 +705,8 @@ const LULL: Duration = Duration::from_millis(150);
 const FOLLOW: f32 = 0.04;
 /// How fast the cards zoom out as the ring starts, and in as they settle.
 const ZOOM_EASE: f32 = 0.08;
+/// And into a card opening, once the hand is ahead of it (motion::HURRY).
+const ZOOM_HURRY: f32 = ZOOM_EASE / 5.0;
 
 impl Runtime {
     fn new(ui: Arc<Ui>, sender: Arc<dyn Sender>, fonts: paint::Fonts, display: device::Display,
@@ -718,7 +723,7 @@ impl Runtime {
             seen: (SEEN_FAR.load(std::sync::atomic::Ordering::Relaxed), SEEN_NEAR.load(std::sync::atomic::Ordering::Relaxed)),
             rest: false, black: false, beat: 0, last_beat: now,
             scratch: vec![0; (paint::side() * paint::side() * 4) as usize], sweep: None, live: None, ticker: None, last_frame: now,
-            last_check: now - Duration::from_secs(10), last_nudge: None, nlclient: false, elsewhere: false, moved: Duration::ZERO, before_moving: Default::default(), frames: Default::default(), spent: Default::default(), paced: Default::default(), minute: Default::default(),
+            last_check: now - Duration::from_secs(10), last_nudge: None, nlclient: false, elsewhere: false, early: Vec::new(), moved: Duration::ZERO, before_moving: Default::default(), frames: Default::default(), spent: Default::default(), paced: Default::default(), minute: Default::default(),
             pressed: None, back_chosen: None, back_since: None, native_input: now, settings_checked: now, settings_seen: 0, native_settings: false, native_off_dial: false,
             nest_checked: now - Duration::from_secs(10), pulse: None, next_pulse: now, glide: None, force_draw: false, last_click: now, cards_stale: false, home_from: None, set_words: false, volume_view: false, progress_drawn: now, fade_next: false, options_shown: None,
             recolour: None, stills: HashMap::new(), now_shown: (0.0, 0.0), now_side: 1.0,
@@ -743,8 +748,9 @@ impl Runtime {
             // to show (no cards, or asleep on nlclient's dial), to wake the
             // unit less, as input still ends the wait at once.
             let idle = matches!(self.machine.mode, Mode::Idle) || (self.machine.mode == Mode::Home && !device::lit());
-            let wait = if self.moving() && std::mem::take(&mut self.showed) {
-                // The cards on the move: the display's flip paces the frames.
+            let wait = if !self.early.is_empty() || self.moving() && std::mem::take(&mut self.showed) {
+                // The hand moved while the display did; or the cards on the
+                // move: the display's flip paces the frames.
                 0
             } else if self.animating() || self.pressed.is_some() || self.back_since.is_some() {
                 8
@@ -753,8 +759,10 @@ impl Runtime {
             } else {
                 50
             };
-            let events = self.input.wait(Duration::from_millis(wait));
+            let mut events = std::mem::take(&mut self.early);
+            let arrived = self.input.wait(Duration::from_millis(wait));
             let now = Instant::now();
+            events.extend(arrived.into_iter().map(|event| (now, event)));
             self.machine.set_wall(now, unix_now());
             let mut effects = Vec::new();
             // Not while the cards move: looking through /proc costs a frame.
@@ -806,12 +814,12 @@ impl Runtime {
             let before = self.machine.mode.clone();
             let turned = !events.is_empty();
             // The ring itself, not the button: a count gives way only to the hand.
-            let rotated = events.iter().any(|e| e.kind == device::EV_REL);
+            let rotated = events.iter().any(|(_, e)| e.kind == device::EV_REL);
             if turned && self.machine.mode == Mode::Native {
                 self.native_input = now;
                 self.settings_seen = 0;
             }
-            for event in events {
+            for (at, event) in events {
                 let input = match (event.kind, event.code, event.value) {
                     // The ADC counts anticlockwise up: clockwise is positive here.
                     (device::EV_REL, device::REL_DIAL, value) => Input::Turn(-value),
@@ -820,7 +828,7 @@ impl Runtime {
                     // Whether the display was lit is taken as the button goes
                     // down: pressing it lights the display before it comes up.
                     (device::EV_KEY, device::KEY_ENTER, 1) => {
-                        self.pressed = Some((now, false, lit));
+                        self.pressed = Some((at, false, lit));
                         if lit {
                             self.light_press();
                         }
@@ -839,14 +847,14 @@ impl Runtime {
                             if let Some(told) = self.back_chosen.take().filter(|_| self.machine.mode == Mode::Native) {
                                 self.back_since = Some((now, told));
                             }
-                            self.machine.input(Input::Press, now, was_lit, &mut effects);
+                            self.machine.input(Input::Press, at, was_lit, &mut effects);
                             continue;
                         }
                         _ => continue,
                     },
                     _ => continue,
                 };
-                self.machine.input(input, now, lit, &mut effects);
+                self.machine.input(input, at, lit, &mut effects);
             }
             let (alerts, alert) = self.ui.alert.lock().unwrap().clone();
             if alerts != self.alerts {
@@ -1251,6 +1259,15 @@ impl Runtime {
         Instant::now()
     }
 
+    /// Reads the ring and the button while a movement runs, for the loop to
+    /// act on once it ends; whether the hand is ahead of it (hurries).
+    fn hand(&mut self) -> bool {
+        let events = self.input.wait(Duration::ZERO);
+        let now = Instant::now();
+        self.early.extend(events.into_iter().map(|event| (now, event)));
+        hurries(&self.early, self.machine.waking_turn())
+    }
+
     /// Adds an animation's frames to this minute's, and a minute on, sends
     /// Home Assistant the typical and the slowest: smoothness as it is in
     /// use, with nothing run to measure it.
@@ -1486,11 +1503,15 @@ impl Runtime {
         // The card as it is now, not as it was when last drawn.
         self.refresh(at as i64);
         let mut last = Instant::now();
+        let mut ease = ZOOM_EASE;
         while self.zoom < 1.0 {
             std::thread::sleep(Duration::from_millis(8));
+            if self.hand() {
+                ease = ZOOM_HURRY;
+            }
             let elapsed = last.elapsed().as_secs_f32();
             last = Instant::now();
-            let mut next = self.zoom + (1.0 - self.zoom) * (1.0 - (-elapsed / ZOOM_EASE).exp());
+            let mut next = self.zoom + (1.0 - self.zoom) * (1.0 - (-elapsed / ease).exp());
             if 1.0 - next < 0.002 {
                 next = 1.0;
             }
@@ -2701,17 +2722,18 @@ impl Runtime {
     }
 
     /// Moves the display from what shows to `to` by `kind`, a frame at a
-    /// time as the display takes them (blocking: a transition is short).
+    /// time as the display takes them. Blocking, but the hand is read as it
+    /// goes, and once ahead of it the rest is over in a few frames.
     fn transit(&mut self, to: &[u8], kind: Transition) {
         if kind == Transition::Cut {
             return;
         }
         let from = self.display.current();
         let mut out = vec![0; from.len()];
-        let (started, length) = (self.start_moving(), kind.length().as_secs_f32());
+        let (started, mut pace) = (self.start_moving(), motion::Pace::new(kind.length()));
         loop {
             let frame = Instant::now();
-            let t = started.elapsed().as_secs_f32() / length;
+            let t = pace.at(started.elapsed());
             if t >= 1.0 {
                 break;
             }
@@ -2719,9 +2741,22 @@ impl Runtime {
             self.display.show(&out);
             self.count_frame(frame.elapsed(), prof::take());
             self.count_gap();
+            if self.hand() {
+                pace.hurry(started.elapsed());
+            }
         }
         self.moved += started.elapsed();
     }
+}
+
+/// Whether the hand is ahead of a movement: the button down, or the ring
+/// turned as far as anything takes a turn for (less is only its noise).
+/// Not a turn going on from the one that woke the display into a screen it
+/// would change (`waking`): it moves nothing, so what it woke comes as ever.
+fn hurries(early: &[(Instant, device::Event)], waking: bool) -> bool {
+    let turned: i32 = early.iter().filter(|(_, e)| (e.kind, e.code) == (device::EV_REL, device::REL_DIAL)).map(|(_, e)| e.value).sum();
+    !waking && turned.abs() >= machine::VALUE_STEP
+        || early.iter().any(|(_, e)| (e.kind, e.code, e.value) == (device::EV_KEY, device::KEY_ENTER, 1))
 }
 
 /// Which screen a sweep belongs to: the kind of value, and whose.
@@ -2994,6 +3029,19 @@ mod tests {
                 {"id":"light.reading","name":"Reading","on":true,"dimmable":true,"brightness":40}]}]}"#).unwrap();
         machine.set_cards(cards, &mut vec![]);
         machine
+    }
+
+    #[test]
+    fn a_hand_ahead_of_a_movement_hurries_it() {
+        let now = Instant::now();
+        let turn = |value| (now, device::Event { kind: device::EV_REL, code: device::REL_DIAL, value });
+        let key = |value| (now, device::Event { kind: device::EV_KEY, code: device::KEY_ENTER, value });
+        assert!(!hurries(&[], false));
+        assert!(!hurries(&[turn(3), turn(-2)], false), "the ring's noise");
+        assert!(hurries(&[turn(-20), turn(-20)], false), "a turn, either way");
+        assert!(!hurries(&[turn(-200)], true), "the turn that woke it, going on");
+        assert!(hurries(&[key(1)], true), "a press always");
+        assert!(!hurries(&[key(0)], false), "a hold let go");
     }
 
     #[test]
