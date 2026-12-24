@@ -546,6 +546,10 @@ struct Runtime {
     /// The screen lit while the button is down (D2): drawn whole again as
     /// it comes up.
     press_lit: bool,
+    /// How long this turn of the loop's movements ran, their frames counted
+    /// one by one, and where the time before them went (prof).
+    moved: Duration,
+    before_moving: [u32; prof::PARTS],
     /// Frames of the animation under way: how many, how long all told, the
     /// longest.
     frames: (u32, Duration, Duration),
@@ -714,7 +718,7 @@ impl Runtime {
             seen: (SEEN_FAR.load(std::sync::atomic::Ordering::Relaxed), SEEN_NEAR.load(std::sync::atomic::Ordering::Relaxed)),
             rest: false, black: false, beat: 0, last_beat: now,
             scratch: vec![0; (paint::side() * paint::side() * 4) as usize], sweep: None, live: None, ticker: None, last_frame: now,
-            last_check: now - Duration::from_secs(10), last_nudge: None, nlclient: false, elsewhere: false, frames: Default::default(), spent: Default::default(), paced: Default::default(), minute: Default::default(),
+            last_check: now - Duration::from_secs(10), last_nudge: None, nlclient: false, elsewhere: false, moved: Duration::ZERO, before_moving: Default::default(), frames: Default::default(), spent: Default::default(), paced: Default::default(), minute: Default::default(),
             pressed: None, back_chosen: None, back_since: None, native_input: now, settings_checked: now, settings_seen: 0, native_settings: false, native_off_dial: false,
             nest_checked: now - Duration::from_secs(10), pulse: None, next_pulse: now, glide: None, force_draw: false, last_click: now, cards_stale: false, home_from: None, set_words: false, volume_view: false, progress_drawn: now, fade_next: false, options_shown: None,
             recolour: None, stills: HashMap::new(), now_shown: (0.0, 0.0), now_side: 1.0,
@@ -1105,6 +1109,7 @@ impl Runtime {
                 self.draw_home();
             }
             if self.machine.owns() {
+                (self.moved, self.before_moving) = Default::default();
                 let started = Instant::now();
                 let drew = match self.machine.position() {
                     Some(target) => self.follow(target, elapsed, dirty),
@@ -1129,17 +1134,16 @@ impl Runtime {
                         }
                     }
                 };
-                let spent = prof::take();
+                let mut spent = prof::take();
                 self.showed = drew;
                 if drew {
-                    let took = started.elapsed();
-                    if took > self.frames.2 {
-                        self.spent.1 = spent;
-                    }
-                    for (sum, part) in self.spent.0.iter_mut().zip(spent) {
+                    // A movement's own frames are counted already: what's
+                    // left is drawing the screen it went to.
+                    let took = started.elapsed().saturating_sub(self.moved);
+                    for (sum, part) in spent.iter_mut().zip(self.before_moving) {
                         *sum += part;
                     }
-                    self.frames = (self.frames.0 + 1, self.frames.1 + took, self.frames.2.max(took));
+                    self.count_frame(took, spent);
                     // The gen 2 leaves its core to the rest after each frame
                     // (device::favour): a quarter as long as it took, at least
                     // 4 ms; nlclient, drawing aside, waits 100 ms a frame
@@ -1154,13 +1158,7 @@ impl Runtime {
                             crate::health::Level::Critical => took * 2,
                         });
                     }
-                    let shown = Instant::now();
-                    if let Some(gap) = self.paced.0.map(|last| shown.duration_since(last)).filter(|gap| *gap < LULL) {
-                        let late = (gap > LATE) as u32;
-                        self.paced = (Some(shown), self.paced.1 + gap, self.paced.2 + 1, self.paced.3 + late);
-                    } else {
-                        self.paced.0 = Some(shown);
-                    }
+                    self.count_gap();
                 }
             } else {
                 self.view = None;
@@ -1220,6 +1218,37 @@ impl Runtime {
                 }
             }
         }
+    }
+
+    /// Counts a frame shown: how long it took, and where that went.
+    fn count_frame(&mut self, took: Duration, spent: [u32; prof::PARTS]) {
+        if took > self.frames.2 {
+            self.spent.1 = spent;
+        }
+        for (sum, part) in self.spent.0.iter_mut().zip(spent) {
+            *sum += part;
+        }
+        self.frames = (self.frames.0 + 1, self.frames.1 + took, self.frames.2.max(took));
+    }
+
+    /// Counts the time since the frame before, as one shows.
+    fn count_gap(&mut self) {
+        let shown = Instant::now();
+        if let Some(gap) = self.paced.0.map(|last| shown.duration_since(last)).filter(|gap| *gap < LULL) {
+            let late = (gap > LATE) as u32;
+            self.paced = (Some(shown), self.paced.1 + gap, self.paced.2 + 1, self.paced.3 + late);
+        } else {
+            self.paced.0 = Some(shown);
+        }
+    }
+
+    /// A movement begins: its frames are counted one by one, apart from the
+    /// drawing before it.
+    fn start_moving(&mut self) -> Instant {
+        for (sum, part) in self.before_moving.iter_mut().zip(prof::take()) {
+            *sum += part;
+        }
+        Instant::now()
     }
 
     /// Adds an animation's frames to this minute's, and a minute on, sends
@@ -2398,17 +2427,21 @@ impl Runtime {
             let mut turn = screens::options_turn(&self.fonts, &title);
             let middle = |k: usize| options.get(k).map(|item| screens::option_middle(&self.fonts, item, accent));
             if let (Some(old), Some(new)) = (middle(from), middle(selected)) {
-                let (started, length) = (Instant::now(), OPTION_TURN.as_secs_f32());
+                let (started, length) = (self.start_moving(), OPTION_TURN.as_secs_f32());
                 let mut frames = 0;
                 loop {
                     let t = started.elapsed().as_secs_f32() / length;
                     if t >= 1.0 {
                         break;
                     }
+                    let frame = Instant::now();
                     let canvas = screens::options_turning(&mut turn, &options, from, selected, motion::curve(t), accent, &old, &new);
                     self.display.show(&device::frame(canvas));
+                    self.count_frame(frame.elapsed(), prof::take());
+                    self.count_gap();
                     frames += 1;
                 }
+                self.moved += started.elapsed();
                 // Too few to read as movement: say so, as for frames that miss the display's.
                 if frames < 10 {
                     logf!("ui: options turned in {frames} frames over {} ms", started.elapsed().as_millis());
@@ -2675,15 +2708,19 @@ impl Runtime {
         }
         let from = self.display.current();
         let mut out = vec![0; from.len()];
-        let (started, length) = (Instant::now(), kind.length().as_secs_f32());
+        let (started, length) = (self.start_moving(), kind.length().as_secs_f32());
         loop {
+            let frame = Instant::now();
             let t = started.elapsed().as_secs_f32() / length;
             if t >= 1.0 {
-                return;
+                break;
             }
             motion::frame(kind, &from, to, t, &mut out);
             self.display.show(&out);
+            self.count_frame(frame.elapsed(), prof::take());
+            self.count_gap();
         }
+        self.moved += started.elapsed();
     }
 }
 
