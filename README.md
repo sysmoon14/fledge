@@ -272,7 +272,9 @@ Logs (every run's steps and log), About and, under Tools, the 3rd generation's
 application boot and a serial console on a patched unit's USB root shell. The
 external temperature option isn't in the app: on a 3rd generation unit, turn it
 on from Home Assistant with the Nest's **External temperature** switch (the unit
-reboots into it), or patch with `--external-temperature`.
+reboots into it), or patch with `--external-temperature`. With it comes a
+**Temperature offset** (-5 to 5 °C, 0 at first), added to the Nest's own reading
+while no room thermometer sends one.
 On a Heat Link model with no Heat Link (or with Zigbee or Thread on), answer
 **Wired to the Nest's base, or no Heat Link** under Your heating, or turn on the
 Nest's **Works With Nest boiler** switch in Home Assistant later (the unit

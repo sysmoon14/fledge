@@ -54,6 +54,10 @@
 //!                                      ON, OFF or {"on": true, "lease": 600}:
 //!                                      the boost runs on while asked
 //!                                      (hotwater.rs)
+//!   <prefix>/<serial>/set/temperature_offset
+//!                                      °C added to the backplate's reading,
+//!                                      -5 to 5, with -external-temperature
+//!                                      (offset.rs)
 //!   <prefix>/<serial>/set/time_zone    a tz database name (retained): the
 //!                                      zone the Nest's own screens and
 //!                                      schedule keep, from its next weather
@@ -84,7 +88,7 @@ use crate::weather::Outdoor;
 /// update itself, and its check button.
 const UPDATE_ENTITIES: [(&str, &str); 3] = [("update", "nestlocal"), ("button", "check_update"), ("switch", "update_pre_releases")];
 /// What -external-temperature adds (announce).
-const SENSOR_ENTITIES: [(&str, &str); 2] = [("sensor", "external_temperature"), ("sensor", "temperature_source")];
+const SENSOR_ENTITIES: [(&str, &str); 3] = [("sensor", "external_temperature"), ("sensor", "temperature_source"), ("number", "temperature_offset")];
 /// What stays announced while the Nest isn't a thermostat (role.rs): what
 /// it senses and what keeps it, besides the motion sensors; nothing that
 /// controls or reports heating.
@@ -140,6 +144,8 @@ pub struct Bridge {
     pub role: crate::role::Role,
     /// Whether Home Assistant decides when to heat (demand.rs).
     pub heat_control: crate::demand::HeatControl,
+    /// What the backplate's reading is corrected by (offset.rs).
+    pub offset: crate::offset::Offset,
 }
 
 impl Bridge {
@@ -172,6 +178,7 @@ impl Bridge {
             me: me.clone(),
             role: Default::default(),
             heat_control: Default::default(),
+            offset: Default::default(),
         })
     }
 
@@ -190,7 +197,62 @@ impl Bridge {
                 bridge.publish_state();
             }
         });
+        self.offset.start(crate::sensor::boot_time());
         let _ = self.sensor.set(sensor);
+    }
+
+    /// The backplate's reading from motion.rs, taken `at` since boot: with an
+    /// offset it may be the stand-in sensor's (offset.rs).
+    pub fn backplate(&self, celsius: f64, at: Duration) {
+        let Some(sensor) = self.sensor.get().filter(|_| self.role.acting()) else { return };
+        if let Some(act) = self.offset.backplate(celsius, at, crate::sensor::boot_time(), sensor.timeout()) {
+            self.offset_act(sensor, act, false);
+        }
+    }
+
+    /// Says that an offset has no readings to work from, if so.
+    pub fn offset_unheard(&self) {
+        if self.sensor.get().is_some() && self.role.acting() && self.offset.unheard(crate::sensor::boot_time()) {
+            logf!("temperature offset: no reading of the backplate's in nlclient's log: the offset does nothing");
+        }
+    }
+
+    /// set/temperature_offset: the offset, °C.
+    pub fn set_offset(&self, arg: &str) -> Result<(), String> {
+        let sensor = self.sensor.get().ok_or("this unit runs without -external-temperature")?;
+        if !self.role.acting() {
+            return Err("not acting as a thermostat".into());
+        }
+        let act = self.offset.set(arg, crate::sensor::boot_time(), sensor.timeout())?;
+        logf!("temperature offset: {} °C", self.offset.get());
+        if let Some(act) = act {
+            self.offset_act(sensor, act, true);
+        }
+        self.publish_state();
+        Ok(())
+    }
+
+    /// Does what the offset asks of the stand-in sensor; `asked` as Home
+    /// Assistant set it.
+    fn offset_act(&self, sensor: &crate::sensor::Sensor, act: crate::offset::Act, asked: bool) {
+        let (celsius, at) = match act {
+            crate::offset::Act::Feed(celsius, at) => (celsius, at),
+            crate::offset::Act::Stop => {
+                sensor.clear();
+                return crate::sensor::deselect(&self.store, &self.serial, &sensor.bucket);
+            }
+        };
+        let first = !sensor.has_reading();
+        match sensor.renew(celsius, at) {
+            Ok(true) => logf!("temperature offset: reading {celsius:.2} °C"),
+            Ok(false) => {}
+            Err(e) => return logf!("temperature offset: {celsius} °C: {e}"),
+        }
+        // Only the first chooses the sensor, as a room thermometer's: the
+        // backplate chosen since on the Nest's own menu stays.
+        if first || asked {
+            crate::sensor::select(&self.store, &self.serial, &sensor.bucket);
+        }
     }
 
     /// Offers `repo`'s latest release on an update entity, checked daily and
@@ -649,6 +711,7 @@ impl Bridge {
         if let Some(sensor) = self.sensor.get() {
             shown.insert("external_temperature".into(), sensor.reading().map_or(Value::Null, Value::from));
             shown.insert("temperature_source".into(), self.temperature_source().map_or(Value::Null, Value::from));
+            shown.insert("temperature_offset".into(), num(self.offset.get()));
         }
         // How the connection fares, since nestlocal started: in the state a
         // reconnection publishes, so a drop shows at once.
@@ -779,6 +842,30 @@ impl Bridge {
             sensor(&mut add, "external_temperature", "External temperature", "°C", "temperature", diag());
             add("sensor", "temperature_source", "Temperature source",
                 fields!{"value_template" => tmpl("temperature_source"), "entity_category" => "diagnostic", "icon" => "mdi:thermometer-lines"});
+            // A difference, not a temperature: with the class Home Assistant
+            // would take 1 °C for 33.8 °F, so what the Nest shows picks the
+            // unit here. Sent in °C either way.
+            let mut offset = fields!{
+                "command_topic" => format!("{set}temperature_offset"),
+                "entity_category" => "config",
+                "icon" => "mdi:thermometer-plus",
+                "mode" => "box",
+            };
+            offset.extend(if sprint(dev.get("temperature_scale")) == "F" {
+                fields!{
+                    "value_template" => "{{ (value_json.temperature_offset * 1.8) | round(1) }}",
+                    "command_template" => "{{ (value / 1.8) | round(2) }}",
+                    "min" => num(-crate::offset::MOST * 1.8), "max" => num(crate::offset::MOST * 1.8), "step" => num(0.2),
+                    "unit_of_measurement" => "°F",
+                }
+            } else {
+                fields!{
+                    "value_template" => tmpl("temperature_offset"),
+                    "min" => num(-crate::offset::MOST), "max" => num(crate::offset::MOST), "step" => num(0.1),
+                    "unit_of_measurement" => "°C",
+                }
+            });
+            add("number", "temperature_offset", "Temperature offset", offset);
         }
         sensor(&mut add, "battery_level", "Battery voltage", "V", "voltage", diag());
         // Unknown ("None") until there are readings enough to say.
@@ -1495,6 +1582,7 @@ pub mod tests {
         let b = Bridge::new("nestlocal", "homeassistant", "S", temp_store(), Arc::new(Outdoor::default()), None, false);
         b.role.move_to(crate::role::tests::temp_file());
         b.heat_control.move_to(crate::demand::tests::temp_file());
+        b.offset.move_to(crate::offset::tests::temp_file());
         b
     }
 
@@ -1664,6 +1752,7 @@ pub mod tests {
         assert_eq!(b.stale_sensor_topics("nestlocal_s"), vec![
             "homeassistant/sensor/nestlocal_s/external_temperature/config".to_string(),
             "homeassistant/sensor/nestlocal_s/temperature_source/config".to_string(),
+            "homeassistant/number/nestlocal_s/temperature_offset/config".to_string(),
         ]);
         // And they are what announce adds with the option.
         let (dev, sh) = everything();
@@ -1677,12 +1766,91 @@ pub mod tests {
             b.announce(&dev, &sh);
             let configs = b.announced.lock().unwrap().clone().unwrap();
             for topic in ["homeassistant/sensor/nestlocal_s/external_temperature/config",
-                          "homeassistant/sensor/nestlocal_s/temperature_source/config"] {
+                          "homeassistant/sensor/nestlocal_s/temperature_source/config",
+                          "homeassistant/number/nestlocal_s/temperature_offset/config"] {
                 assert!(configs.contains_key(topic), "{topic}");
             }
             assert!(b.stale_sensor_topics("nestlocal_s").is_empty());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bridge with the stand-in sensor, whose start is past.
+    fn with_sensor(name: &str) -> (Arc<Bridge>, Arc<crate::sensor::Sensor>) {
+        let dir = std::env::temp_dir().join(format!("nestlocal-bridge-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sensor = crate::sensor::Sensor::open(&dir.join("identity.json"), "S", &dir.join("settings"),
+                                                 std::time::Duration::from_secs(1800)).unwrap();
+        let b = test_bridge();
+        b.attach_sensor(sensor.clone());
+        b.offset.waited();
+        (b, sensor)
+    }
+
+    #[test]
+    fn a_temperature_offset_regulates_from_the_backplate_s_own_reading() {
+        let (b, sensor) = with_sensor("offset");
+        let selected = || crate::sensor::selected(&b.store, "S", &sensor.bucket);
+        // What the Nest shows is the stand-in's while that is selected, and
+        // its buckets have the backplate to the half degree.
+        let read = |backplate: f64, shown: f64| {
+            b.store.merge("shared.S", &fields!{"current_temperature" => shown}, 0, 0, true);
+            let (o, _) = b.store.merge("device.S", &fields!{"backplate_temperature" => (backplate * 2.0).round() / 2.0}, 0, 0, true);
+            b.changed(&o);
+            b.backplate(backplate, crate::sensor::boot_time());
+        };
+        read(21.0, 21.0);
+        assert_eq!((sensor.reading(), selected()), (None, false), "no offset: as if it weren't there");
+        b.command("temperature_offset", b"-1.5");
+        assert_eq!((sensor.reading(), selected()), (Some(19.5), true), "at once");
+        read(21.21, 19.5);
+        assert_eq!(sensor.reading(), Some(19.7), "added once, not to what it made of it");
+        for bad in ["nan", "6", "warm"] {
+            b.command("temperature_offset", bad.as_bytes());
+            assert_eq!((b.offset.get(), sensor.reading()), (-1.5, Some(19.7)), "{bad}");
+        }
+        // The backplate chosen on the Nest's own menu stays.
+        crate::sensor::deselect(&b.store, "S", &sensor.bucket);
+        read(21.3, 21.3);
+        assert_eq!((sensor.reading(), selected()), (Some(19.8), false));
+        b.command("temperature_offset", b"0");
+        assert_eq!((sensor.reading(), selected()), (None, false), "back to the backplate");
+        read(21.4, 21.4);
+        assert_eq!((sensor.reading(), selected()), (None, false));
+        b.command("temperature_offset", b"1");
+        assert_eq!((sensor.reading(), selected()), (Some(22.4), true));
+    }
+
+    #[test]
+    fn a_room_thermometer_s_reading_is_not_the_offset_s_to_change() {
+        let (b, sensor) = with_sensor("offset-room");
+        let read = |backplate: f64| b.backplate(backplate, crate::sensor::boot_time());
+        read(21.0);
+        b.command("temperature_offset", b"2");
+        assert_eq!(sensor.reading(), Some(23.0));
+        b.command("external_temperature", b"18.4");
+        read(21.5);
+        b.command("temperature_offset", b"3");
+        assert_eq!(sensor.reading(), Some(18.4));
+        b.command("temperature_offset", b"0");
+        assert_eq!(sensor.reading(), Some(18.4));
+        assert!(crate::sensor::selected(&b.store, "S", &sensor.bucket));
+    }
+
+    #[test]
+    fn a_temperature_offset_is_a_difference_in_the_unit_the_nest_shows() {
+        let (b, _) = with_sensor("offset-unit");
+        for (scale, unit, most, step) in [("C", "°C", 5.0, 0.1), ("F", "°F", 9.0, 0.2)] {
+            *b.announced.lock().unwrap() = None;
+            b.announce(&fields!{"temperature_scale" => scale}, &Fields::new());
+            let configs = b.announced.lock().unwrap().clone().unwrap();
+            let c: Value = serde_json::from_str(&configs["homeassistant/number/nestlocal_s/temperature_offset/config"]).unwrap();
+            assert_eq!(c["device_class"], Value::Null, "Home Assistant would take it for a temperature");
+            assert_eq!(c["unit_of_measurement"], json!(unit));
+            assert_eq!([&c["min"], &c["max"], &c["step"]].map(|v| v.as_f64().unwrap()), [-most, most, step]);
+            assert_eq!(c.get("command_template").is_some(), scale == "F");
+        }
     }
 
     #[test]

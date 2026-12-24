@@ -31,6 +31,7 @@ mod mqtttls;
 mod network;
 mod nlsettings;
 mod occupancy;
+mod offset;
 mod role;
 mod schedule;
 mod sensor;

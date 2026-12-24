@@ -23,6 +23,10 @@
 //!   0.001-0.002 V. vo is the backplate powering the display: all or
 //!   nothing, so it says whether the unit has external power. "vb V", further
 //!   along the "state" line, is the battery (battery.rs).
+//! - "temp message T H": the backplate's thermometer, hundredths of °C, and
+//!   humidity, tenths of a percent, as each reading comes in: about one a
+//!   minute, asleep too (each wakes the unit). For the temperature offset
+//!   (offset.rs).
 //!
 //! - nlclient's event log (occupancy::EVENT_LOG) "RealTimeOccupancy" lines:
 //!   motion too, a line per 30-second slot with some, so possibly late:
@@ -164,6 +168,27 @@ fn battery(line: &str) -> Option<f64> {
     said.starts_with("state ").then(|| volts(said, " vb "))?.map(f64::from)
 }
 
+/// The backplate's temperature, °C, if a line of nlclient's log gives it.
+fn temperature(line: &str) -> Option<f64> {
+    let (_, said) = line.split_once("backplate controller: temp message ")?;
+    said.split_whitespace().next()?.parse::<i32>().ok().map(|hundredths| f64::from(hundredths) / 100.0)
+}
+
+/// When a line read at `now` (since boot; `clock`, by the wall) was written:
+/// by its own time, if that is since the log was last read, as it must be.
+/// If it isn't (the clock was set, or nlclient keeps another zone), the time
+/// of that last read: it is no older than that.
+fn written<Tz: chrono::TimeZone>(line: &str, since: Duration, now: Duration, clock: &chrono::DateTime<Tz>) -> Duration {
+    let own = line.get(..19).and_then(|t| chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S").ok());
+    let ago = own.map(|t| clock.timezone().from_local_datetime(&t)).and_then(|t| {
+        // Two as summer time ends: the older, if it can be either.
+        [t.clone().earliest(), t.latest()].into_iter().flatten()
+            .filter_map(|t| clock.clone().signed_duration_since(t).to_std().ok())
+            .find(|ago| *ago <= now.saturating_sub(since) + Duration::from_secs(1))
+    });
+    ago.map_or(since, |ago| now.saturating_sub(ago).max(since))
+}
+
 /// Whether a line of nlclient's log says it shows one of its alerts.
 pub fn nest_alert(line: &str) -> bool {
     line.contains("alert manager: showing alert:")
@@ -183,15 +208,21 @@ struct Follower {
     inode: u64,
     pos: u64,
     partial: String,
+    /// When it was last read, and the time before, since boot: what the last
+    /// read gave was written between the two.
+    read: Duration,
+    since: Duration,
 }
 
 impl Follower {
     fn open(path: PathBuf) -> Option<Follower> {
         let m = std::fs::metadata(&path).ok()?;
-        Some(Follower { path, inode: m.ino(), pos: m.len(), partial: String::new() })
+        let now = crate::sensor::boot_time();
+        Some(Follower { path, inode: m.ino(), pos: m.len(), partial: String::new(), read: now, since: now })
     }
 
     fn lines(&mut self) -> Vec<String> {
+        let now = crate::sensor::boot_time();
         let Ok(m) = std::fs::metadata(&self.path) else { return Vec::new() };
         if m.ino() != self.inode || m.len() < self.pos {
             // Rotated: the new file is read from its start.
@@ -200,6 +231,7 @@ impl Follower {
             self.partial.clear();
         }
         if m.len() == self.pos {
+            (self.since, self.read) = (self.read, now);
             return Vec::new();
         }
         let mut bytes = Vec::new();
@@ -209,6 +241,7 @@ impl Follower {
         });
         let Ok(n) = read else { return Vec::new() };
         self.pos += n as u64;
+        (self.since, self.read) = (self.read, now);
         self.partial.push_str(&String::from_utf8_lossy(&bytes));
         let complete = self.partial.rfind('\n').map_or(0, |i| i + 1);
         let lines = self.partial[..complete].lines().map(str::to_string).collect();
@@ -249,6 +282,9 @@ pub fn start(bridge: Arc<Bridge>) {
             }
             for volts in lines.iter().filter_map(|l| battery(l)) {
                 bridge.battery(volts);
+            }
+            if let Some((line, celsius)) = lines.iter().rev().find_map(|l| Some((l, temperature(l)?))) {
+                bridge.backplate(celsius, written(line, log.since, crate::sensor::boot_time(), &chrono::Local::now()));
             }
             let mut light = None;
             let mut power = None;
@@ -349,6 +385,50 @@ mod tests {
         assert_eq!(battery(&state.replace("vb 3.92V", "vb ?")), None);
         assert_eq!(battery(&state.replace(", vb 3.92V", "")), None);
         assert_eq!(battery("2026-11-10 11:56:09.893029 09AB01AC36230301 nlclient[31184:bckpla] (2) backplate controller: msg: *HVAC power  vusb 10 vin 1097 vout 4647"), None);
+    }
+
+    const TEMPERATURE: &str = "2026-12-24 12:25:46.551619 09AB01AC36230301 nlclient[555:bckpla] (2) backplate controller: temp message 2171 534";
+
+    #[test]
+    fn the_backplate_s_temperature_is_in_its_temp_messages() {
+        assert_eq!(temperature(TEMPERATURE), Some(21.71));
+        assert_eq!(temperature("2026-12-24 12:26:46.473513 09AB01AC36230301 nlclient[555:bckpla] (2) backplate controller: temp message 2169 534"), Some(21.69));
+        assert_eq!(temperature(&TEMPERATURE.replace("2171", "-50")), Some(-0.5));
+        assert_eq!(temperature(&TEMPERATURE.replace("2171 534", "")), None);
+        assert_eq!(temperature(READING), None);
+        assert_eq!(reading(TEMPERATURE), None, "no event");
+    }
+
+    #[test]
+    fn a_line_read_late_is_as_old_as_its_own_time_says() {
+        use chrono::TimeZone;
+        let zone = chrono::FixedOffset::east_opt(3600).unwrap();
+        let clock = |h, m, s| zone.with_ymd_and_hms(2026, 12, 24, h, m, s).unwrap();
+        let s = Duration::from_secs;
+        // Written at 12:25:46, seen at once and after a sleep of 20 minutes.
+        assert_eq!(written(TEMPERATURE, s(5000), s(5001), &clock(12, 25, 47)), s(5000));
+        assert_eq!(written(TEMPERATURE, s(5000), s(6200), &clock(12, 45, 36)), s(5010));
+        // A clock that can't be: an hour out, set meanwhile, or none at all.
+        for (line, now) in [(TEMPERATURE, clock(13, 25, 47)), (TEMPERATURE, clock(11, 25, 47)), ("backplate controller: temp message 2171 534", clock(12, 25, 47))] {
+            assert_eq!(written(line, s(5000), s(5060), &now), s(5000), "no older than the last read, and taken to be as old");
+        }
+    }
+
+    #[test]
+    fn what_a_log_gives_was_written_since_it_was_last_read() {
+        let path = std::env::temp_dir().join(format!("nestlocal-motion-since-{}", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        let mut log = Follower::open(path.clone()).unwrap();
+        let opened = log.read;
+        std::thread::sleep(Duration::from_millis(5));
+        std::fs::write(&path, format!("{TEMPERATURE}\n")).unwrap();
+        assert_eq!(log.lines().len(), 1);
+        assert_eq!(log.since, opened);
+        let first = log.read;
+        std::fs::remove_file(&path).unwrap();
+        assert!(log.lines().is_empty());
+        assert_eq!(log.read, first, "gone: not read");
+        assert!(first > opened);
     }
 
     #[test]

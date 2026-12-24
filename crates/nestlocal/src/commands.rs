@@ -233,6 +233,13 @@ impl Bridge {
             }
             return;
         }
+        if name == "temperature_offset" {
+            let arg = String::from_utf8_lossy(payload);
+            if let Err(e) = self.set_offset(&arg) {
+                logf!("mqtt: temperature_offset {:?}: {e}", arg.trim());
+            }
+            return;
+        }
         if name == "call_for_heat" {
             let arg = String::from_utf8_lossy(payload);
             if let Err(e) = self.call_for_heat(&arg) {
@@ -331,12 +338,14 @@ impl Bridge {
         Ok(())
     }
 
-    /// Every few seconds: a lease or a turn of the dial running out.
+    /// Every few seconds: a lease or a turn of the dial running out, and an
+    /// offset that turns out to have nothing to work from.
     pub async fn keep_heat_control(self: std::sync::Arc<Self>) {
         let mut every = tokio::time::interval(std::time::Duration::from_secs(5));
         loop {
             every.tick().await;
             self.tick_heat_control(chrono::Utc::now().timestamp(), crate::demand::Local::now());
+            self.offset_unheard();
         }
     }
 
@@ -650,6 +659,7 @@ impl Bridge {
                 let v = float(arg).ok_or("expected a temperature")?;
                 let first = !sensor.has_reading();
                 sensor.set(v)?;
+                self.offset.outside(crate::sensor::boot_time());
                 if first {
                     crate::sensor::select(&self.store, &self.serial, &sensor.bucket);
                 }

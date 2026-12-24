@@ -17,6 +17,15 @@
 </ul>
 <p>The Nest's <strong>Temperature source</strong> sensor says which thermometer it's using.</p>
 
+<h2 id="temperature-offset">Temperature offset</h2>
+<p>If the Nest reads a little warm or cold where it hangs and you have no room thermometer, set its <strong>Temperature offset</strong> instead: up to 5 °C (9 °F) either way, added to its own thermometer's reading. It needs the same external temperature option as a room thermometer, and at 0 it changes nothing.</p>
+<ul>
+  <li>A room thermometer goes first: while one sends readings, the offset isn't used.</li>
+  <li>After the Nest restarts it waits up to 15 minutes for a room thermometer before it uses the offset.</li>
+  <li>If the Nest's base stops sending readings for 30 minutes, the offset stops until they're back.</li>
+</ul>
+<p>While the offset is in use, <strong>Temperature source</strong> says external, and <strong>External temperature</strong> shows the reading with the offset in it.</p>
+
 <h2 id="hours">Heating and hot water hours</h2>
 <p><strong>Heating today</strong> and <strong>Hot water today</strong> count the hours the Nest has called for each since midnight. They're kept as long-term statistics, so a statistics graph card shows them by day, week or month.</p>
 <pre><code>type: statistics-graph

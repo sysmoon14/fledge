@@ -149,6 +149,20 @@ struct State {
     introduced: bool,
 }
 
+impl State {
+    fn repeat_due(&self, now: Duration) -> bool {
+        self.last_beacon.is_none_or(|at| now.saturating_sub(at) >= REPEAT)
+    }
+}
+
+/// A temperature as the beacon carries it, if it can.
+fn tenths(celsius: f64) -> Result<i16, String> {
+    if !celsius.is_finite() || !(RANGE.0..=RANGE.1).contains(&celsius) {
+        return Err(format!("expected a temperature, {}-{} °C", RANGE.0, RANGE.1));
+    }
+    beacon::tenths(celsius).ok_or_else(|| "out of the sensor's range".into())
+}
+
 /// The sensor nlclient hears.
 pub struct Sensor {
     pub bucket: String,
@@ -214,24 +228,72 @@ impl Sensor {
         self.id
     }
 
-    /// A reading from the thermometer, °C.
+    /// A reading from the thermometer, °C, for nlclient to hear at once.
     pub fn set(&self, celsius: f64) -> Result<(), String> {
-        if !celsius.is_finite() || !(RANGE.0..=RANGE.1).contains(&celsius) {
-            return Err(format!("expected a temperature, {}-{} °C", RANGE.0, RANGE.1));
-        }
-        let tenths = beacon::tenths(celsius).ok_or("out of the sensor's range")?;
+        let tenths = tenths(celsius)?;
         {
             let mut state = self.state.lock().unwrap();
             state.reading = Some((tenths, boot_time()));
             state.pending = true;
         }
+        self.tell();
+        Ok(())
+    }
+
+    /// A reading taken `at`, since boot: it counts for `timeout` from then.
+    /// One that reads as the last did only renews that, with no beacon but
+    /// the repeat when it's due, and nothing to publish. Whether it was news.
+    pub fn renew(&self, celsius: f64, at: Duration) -> Result<bool, String> {
+        let now = boot_time();
+        let news = self.take(celsius, at, now)?;
+        if news {
+            self.tell();
+        } else if self.state.lock().unwrap().repeat_due(now) {
+            // The port ticks each second awake, and a wake can end sooner.
+            self.nudge();
+        }
+        Ok(news)
+    }
+
+    pub(crate) fn take(&self, celsius: f64, at: Duration, now: Duration) -> Result<bool, String> {
+        let tenths = tenths(celsius)?;
+        let mut state = self.state.lock().unwrap();
+        let news = self.fresh(&state, now) != Some(tenths);
+        state.reading = Some((tenths, at));
+        state.pending |= news;
+        Ok(news)
+    }
+
+    /// The port has a beacon to send, and Home Assistant a reading to see.
+    fn tell(&self) {
         // nlclient has a beacon to hear.
         crate::wake::work();
+        self.nudge();
+        self.publish_changes(true);
+    }
+
+    fn nudge(&self) {
         if let Some(notify) = self.notify.get() {
             notify();
         }
+    }
+
+    /// The reading taken away: the sensor falls silent, as one never heard.
+    pub fn clear(&self) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.reading = None;
+            state.pending = false;
+            state.last_beacon = None;
+            // It has been heard: no beacon to introduce it (introduction_report).
+            state.introduced = true;
+        }
         self.publish_changes(true);
-        Ok(())
+    }
+
+    /// How long a reading counts.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
     }
 
     /// Whether a reading has come since nestlocal started.
@@ -241,8 +303,12 @@ impl Sensor {
 
     /// The reading while it is fresh, °C.
     pub fn reading(&self) -> Option<f64> {
+        self.reading_at(boot_time())
+    }
+
+    pub(crate) fn reading_at(&self, now: Duration) -> Option<f64> {
         let state = self.state.lock().unwrap();
-        self.fresh(&state, boot_time()).map(|tenths| f64::from(tenths) / 10.0)
+        self.fresh(&state, now).map(|tenths| f64::from(tenths) / 10.0)
     }
 
     fn fresh(&self, state: &State, now: Duration) -> Option<i16> {
@@ -294,13 +360,12 @@ impl Sensor {
         report
     }
 
-    fn next_report(&self, now: Duration) -> Option<[u8; beacon::REPORT_LEN]> {
+    pub(crate) fn next_report(&self, now: Duration) -> Option<[u8; beacon::REPORT_LEN]> {
         let mut state = self.state.lock().unwrap();
         let Some(tenths) = self.fresh(&state, now) else {
             return self.introduction_report(&mut state);
         };
-        let quiet = state.last_beacon.is_none_or(|at| now.saturating_sub(at) >= REPEAT);
-        if !state.pending && !quiet {
+        if !state.pending && !state.repeat_due(now) {
             return None;
         }
         let sequence = self.next_sequence(&mut state)?;
@@ -462,6 +527,11 @@ pub fn ensure_buckets(store: &Arc<Store>, serial: &str, bucket: &str, where_id: 
 /// The sensor chosen, for its first reading to regulate.
 pub fn select(store: &Store, serial: &str, bucket: &str) {
     choose(store, serial, bucket, true);
+}
+
+/// The backplate chosen again.
+pub fn deselect(store: &Store, serial: &str, bucket: &str) {
+    choose(store, serial, bucket, false);
 }
 
 fn choose(store: &Store, serial: &str, bucket: &str, active: bool) {
@@ -710,6 +780,42 @@ mod tests {
         sensor.set(21.0).unwrap();
         assert!(sensor.next_report(start).is_some(), "a reading goes out at once");
         assert_eq!(sensor.source(), "external");
+    }
+
+    #[test]
+    fn a_reading_taken_away_leaves_the_sensor_silent() {
+        let (sensor, _) = sensor("taken");
+        sensor.introduce_with(|| Some(20.5));
+        let now = boot_time();
+        sensor.renew(21.0, now).unwrap();
+        sensor.next_report(now).unwrap();
+        sensor.clear();
+        assert!(!sensor.has_reading());
+        assert_eq!((sensor.reading(), sensor.source()), (None, "backplate"));
+        assert!(sensor.next_report(now + REPEAT * 2).is_none(), "and not introduced again");
+    }
+
+    #[test]
+    fn a_reading_renewed_tells_nothing_and_nudges_only_for_the_repeat() {
+        use std::sync::atomic::AtomicUsize;
+        let (sensor, _) = sensor("renewed");
+        let (nudged, told) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (n, t) = (nudged.clone(), told.clone());
+        sensor.set_notify(move || { n.fetch_add(1, Ordering::SeqCst); });
+        sensor.on_change(move || { t.fetch_add(1, Ordering::SeqCst); });
+        let counts = || (nudged.load(Ordering::SeqCst), told.load(Ordering::SeqCst));
+        let now = boot_time();
+        assert_eq!(sensor.renew(21.04, now), Ok(true));
+        assert_eq!(counts(), (1, 1));
+        assert!(sensor.next_report(now).is_some());
+        assert_eq!(sensor.renew(20.96, now), Ok(false));
+        assert_eq!(counts(), (1, 1), "the same tenth");
+        assert!(sensor.next_report(now).is_none());
+        sensor.state.lock().unwrap().last_beacon = now.checked_sub(REPEAT);
+        assert_eq!(sensor.renew(21.0, now), Ok(false));
+        assert_eq!(counts(), (2, 1), "the repeat is due");
+        assert_eq!(sensor.renew(21.1, now), Ok(true));
+        assert_eq!(counts(), (3, 2));
     }
 
     #[test]
