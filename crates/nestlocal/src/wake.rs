@@ -523,7 +523,8 @@ impl SleepClient {
         if let Some(conn) = self.wake.as_ref().and_then(|w| w.conn()) {
             report(&self.bus, conn.remote).await;
         }
-        if crate::thread_sleep::blocked() || (self.zigbee && crate::zigbee::wakeup::pending()) {
+        // What came while this waited: a command, a push, the radio.
+        if push_holds_awake() || holding() || crate::thread_sleep::blocked() || (self.zigbee && crate::zigbee::wakeup::pending()) {
             return (ENTITY_PATH.into(), false);
         }
         let iface = self.iface.clone();
