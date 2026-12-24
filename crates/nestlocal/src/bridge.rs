@@ -13,6 +13,11 @@
 //!   <prefix>/<serial>/hot_water_times  the hot water schedule, by day (retained)
 //!   <prefix>/<serial>/motion           ON at each PIR event (motion.rs)
 //!   <prefix>/<serial>/near             ON at each proximity event
+//!   <prefix>/<serial>/light            the ambient light sensor: {"visible",
+//!                                      "infrared"}, in its own counts
+//!                                      (telemetry.rs; retained)
+//!   <prefix>/<serial>/power            the backplate's power: {"external",
+//!                                      "input"} (telemetry.rs; retained)
 //!   <prefix>/<serial>/update           this build and the latest release, with
 //!                                      -update-repo (update.rs; retained)
 //!   <prefix>/<serial>/ui/protocol      what of the home screen cards this build
@@ -117,10 +122,12 @@ pub struct Bridge {
     time_ok: mpsc::Sender<()>,             // Home Assistant answered in time
     time_ok_rx: Mutex<Option<mpsc::Receiver<()>>>,
     sensors: std::sync::atomic::AtomicBool, // motion.rs follows nlclient's log
-    /// The ambient light sensor's last reading (visible, infrared) published.
-    light: Mutex<Option<(u32, u32)>>,
-    /// The backplate power last published: external power, input in 0.1 V.
-    power: Mutex<Option<(bool, i32)>>,
+    /// The ambient light sensor's readings, and what of them went out.
+    light: Mutex<crate::telemetry::Light>,
+    /// The backplate's power, and what of it went out.
+    power: Mutex<crate::telemetry::Power>,
+    /// The Focus card's timer as the UI last told it, for a new connection.
+    focus: Mutex<Option<String>>,
     /// Home Assistant's home screen cards (ui/).
     pub ui: Arc<crate::ui::Ui>,
     /// The releases the update entity offers, with -update-repo (update.rs).
@@ -154,8 +161,9 @@ impl Bridge {
             time_ok,
             time_ok_rx: Mutex::new(Some(time_ok_rx)),
             sensors: std::sync::atomic::AtomicBool::new(false),
-            light: Mutex::new(None),
-            power: Mutex::new(None),
+            light: Default::default(),
+            power: Default::default(),
+            focus: Mutex::new(None),
             ui: Default::default(),
             updates: OnceLock::new(),
             me: me.clone(),
@@ -342,13 +350,24 @@ impl Bridge {
     }
 
     /// The ambient light sensor's reading from motion.rs, on <base>/light
-    /// (retained: the unit reads it only while awake), as it changes.
+    /// (retained: the unit reads it only while awake), as it moves
+    /// (telemetry.rs).
     pub fn light(&self, visible: u32, infrared: u32) {
-        if self.light.lock().unwrap().replace((visible, infrared)) == Some((visible, infrared)) {
-            return;
+        let due = self.light.lock().unwrap().take((visible, infrared), crate::sensor::boot_time());
+        self.publish_light(due);
+    }
+
+    /// Now and then, from motion.rs: a light reading held back may be due.
+    pub fn light_due(&self) {
+        let due = self.light.lock().unwrap().due(crate::sensor::boot_time());
+        self.publish_light(due);
+    }
+
+    fn publish_light(&self, reading: Option<(u32, u32)>) {
+        if let Some((visible, infrared)) = reading {
+            let payload = serde_json::json!({"visible": visible, "infrared": infrared}).to_string();
+            self.publish(&format!("{}/light", self.base), true, payload.as_bytes());
         }
-        let payload = serde_json::json!({"visible": visible, "infrared": infrared}).to_string();
-        self.publish(&format!("{}/light", self.base), true, payload.as_bytes());
     }
 
     /// The memory's reading from health.rs (the gen 2's), on <base>/memory.
@@ -362,16 +381,21 @@ impl Bridge {
     }
 
     /// The backplate's power from motion.rs, on <base>/power (retained: the
-    /// unit reads it only while awake), as it changes: whether the unit
-    /// has external power, and the voltage on the terminals to 0.1 V.
+    /// unit reads it only while awake), as it moves (telemetry.rs): whether
+    /// the unit has external power, and the voltage on the terminals to
+    /// 0.1 V.
     pub fn power(&self, input: f32, output: f32) {
         let external = output >= crate::motion::EXTERNAL_V;
-        let tenths = (input * 10.0).round() as i32;
-        if self.power.lock().unwrap().replace((external, tenths)) == Some((external, tenths)) {
-            return;
+        if self.power.lock().unwrap().take(external, input) {
+            self.publish_power(Some((external, input)));
         }
-        let payload = serde_json::json!({"external": external, "input": tenths as f64 / 10.0}).to_string();
-        self.publish(&format!("{}/power", self.base), true, payload.as_bytes());
+    }
+
+    fn publish_power(&self, reading: Option<(bool, f32)>) {
+        if let Some((external, input)) = reading {
+            let payload = serde_json::json!({"external": external, "input": (f64::from(input) * 10.0).round() / 10.0}).to_string();
+            self.publish(&format!("{}/power", self.base), true, payload.as_bytes());
+        }
     }
 
     /// Connects to the broker, and from then on publishes every change and
@@ -468,6 +492,18 @@ impl Bridge {
             self.publish_raw(&o);
         }
         self.publish_state();
+        // What nothing repeats until it changes.
+        let light = self.light.lock().unwrap().again(crate::sensor::boot_time());
+        self.publish_light(light);
+        let power = self.power.lock().unwrap().again();
+        self.publish_power(power);
+        if let Some(state) = &*self.focus.lock().unwrap() {
+            self.publish_focus(state);
+        }
+    }
+
+    fn publish_focus(&self, state: &str) {
+        self.publish(&format!("{}/focus", self.base), true, state.as_bytes());
     }
 
     fn message(&self, topic: &str, payload: &[u8]) {
@@ -1351,7 +1387,8 @@ impl crate::ui::Sender for Bridge {
     }
 
     fn focus(&self, state: &str) {
-        self.publish(&format!("{}/focus", self.base), true, state.as_bytes());
+        *self.focus.lock().unwrap() = Some(state.into());
+        self.publish_focus(state);
     }
 
     fn focus_event(&self, event: &str) {
@@ -1693,15 +1730,32 @@ pub mod tests {
     }
 
     #[test]
-    fn the_backplate_power_is_published_as_it_changes() {
+    fn what_repeats_only_as_it_changes_goes_out_again_on_a_new_connection() {
+        use crate::ui::Sender;
         let b = test_bridge();
-        assert_eq!(*b.power.lock().unwrap(), None);
+        let (client, mut conn) = mqtt::tests::unwritten();
+        let _ = b.mqtt.set(client);
+        let mut sent = |topic: &str| -> Vec<Value> {
+            mqtt::tests::published(&mut conn).into_iter().filter(|(t, _)| t == topic)
+                .map(|(_, payload)| serde_json::from_str(&payload).unwrap()).collect()
+        };
         b.power(10.97, 4.647);
-        assert_eq!(*b.power.lock().unwrap(), Some((true, 110)));
         b.power(11.01, 4.64);
-        assert_eq!(*b.power.lock().unwrap(), Some((true, 110)), "the same to 0.1 V");
+        assert_eq!(sent("nestlocal/S/power"), [json!({"external": true, "input": 11.0})], "the same but for a flicker");
         b.power(0.33, 0.001);
-        assert_eq!(*b.power.lock().unwrap(), Some((false, 3)));
+        assert_eq!(sent("nestlocal/S/power"), [json!({"external": false, "input": 0.3})]);
+        b.light(12, 19);
+        b.light(13, 19);
+        assert_eq!(sent("nestlocal/S/light"), [json!({"visible": 12, "infrared": 19})]);
+        b.focus(r#"{"state": "focus"}"#);
+        assert_eq!(sent("nestlocal/S/focus"), [json!({"state": "focus"})]);
+
+        for (topic, want) in [("nestlocal/S/power", json!({"external": false, "input": 0.3})),
+                              ("nestlocal/S/light", json!({"visible": 13, "infrared": 19})),
+                              ("nestlocal/S/focus", json!({"state": "focus"}))] {
+            mqtt::Handler::connected(&*b);
+            assert_eq!(sent(topic), [want], "{topic}");
+        }
     }
 
     #[test]

@@ -273,6 +273,8 @@ pub fn start(bridge: Arc<Bridge>) {
             }
             if let Some((visible, infrared)) = light {
                 bridge.light(visible, infrared);
+            } else {
+                bridge.light_due();
             }
             if let Some((input, output)) = power {
                 bridge.power(input, output);

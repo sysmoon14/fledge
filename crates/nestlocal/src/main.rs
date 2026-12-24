@@ -37,6 +37,7 @@ mod store;
 mod settings_ui;
 mod sshd_fix;
 mod structure;
+mod telemetry;
 mod thread_sleep;
 mod ui;
 mod unit_options;

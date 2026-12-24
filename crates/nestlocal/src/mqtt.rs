@@ -749,6 +749,22 @@ pub mod tests {
         broker
     }
 
+    /// A client that counts as connected, with no broker: what it is asked
+    /// to publish stays for `published`.
+    pub fn unwritten() -> (Client, Connection) {
+        let (client, conn) = connection(1);
+        client.connected.store(true, Ordering::Relaxed);
+        (client, conn)
+    }
+
+    /// What was asked to be published since the last look: topics and payloads.
+    pub fn published(conn: &mut Connection) -> Vec<(String, String)> {
+        std::iter::from_fn(|| conn.rx.try_recv().ok()).filter_map(|request| match request {
+            Request::Publish { topic, payload, .. } => Some((topic, String::from_utf8_lossy(&payload).into_owned())),
+            _ => None,
+        }).collect()
+    }
+
     async fn until_connected(client: &Client) {
         while !client.is_connected() {
             tokio::time::sleep(Duration::from_millis(5)).await;
