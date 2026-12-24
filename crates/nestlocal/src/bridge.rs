@@ -482,12 +482,19 @@ impl Bridge {
         }
     }
 
-    /// The unit woke (wake.rs): the connection checks its keepalive.
+    /// The unit woke (wake.rs): the connection checks its keepalive, and a
+    /// Call for heat whose lease ran out asleep is let go.
     pub fn woke(&self) {
+        self.woke_at(chrono::Utc::now().timestamp(), crate::demand::Local::now());
+    }
+
+    /// Woke at `now`, seconds since 1970, and `at` in the week.
+    pub(crate) fn woke_at(&self, now: i64, at: crate::demand::Local) {
         self.wakes.fetch_add(1, Ordering::Relaxed);
         if let Some(c) = self.mqtt.get() {
             c.woke();
         }
+        self.tick_heat_control(now, at);
     }
 
     /// Whether the connection needs the unit awake for now (wake.rs).

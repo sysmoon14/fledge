@@ -322,18 +322,25 @@ impl Bridge {
     /// Every few seconds: a lease or a turn of the dial running out.
     pub async fn keep_heat_control(self: std::sync::Arc<Self>) {
         let mut every = tokio::time::interval(std::time::Duration::from_secs(5));
-        let mut phase = None;
         loop {
             every.tick().await;
-            let now = chrono::Utc::now().timestamp();
-            let shared = self.buckets().remove("shared").unwrap_or_default();
-            let changes = self.heat_control.tick(now, crate::demand::Local::now(), &shared);
-            self.merge_changes("heat control", changes);
-            let p = Some(self.heat_control.phase());
-            if p != phase {
-                phase = p;
-                self.publish_state();
-            }
+            self.tick_heat_control(chrono::Utc::now().timestamp(), crate::demand::Local::now());
+        }
+    }
+
+    /// Lets a lease that ran out by `now` go, and puts back what moved from
+    /// the ask. The unit's wake runs it too (Bridge::woke): the timer above
+    /// counts no time asleep, and a lease runs out by the clock.
+    pub(crate) fn tick_heat_control(&self, now: i64, at: crate::demand::Local) {
+        if !self.heat_control.holding() {
+            return;
+        }
+        let was = self.heat_control.phase();
+        let shared = self.buckets().remove("shared").unwrap_or_default();
+        let changes = self.heat_control.tick(now, at, &shared);
+        self.merge_changes("heat control", changes);
+        if self.heat_control.phase() != was {
+            self.publish_state();
         }
     }
 
@@ -1142,5 +1149,27 @@ mod tests {
         assert_eq!(value("schedule.S", "days")["0"], aside["days"]["0"]);
         assert_ne!(value("schedule.S", "days")["1"], json!({}));
         assert_eq!(value("device.S", "learning_mode"), json!(false), "a written schedule keeps learning off");
+    }
+
+    #[test]
+    fn a_wake_lets_a_lease_that_ran_out_asleep_go_at_once() {
+        let b = test_bridge();
+        let week = json!({"0": {"0": {"entry_type": "setpoint", "time": 23400, "temp": 20}}, "1": {}, "2": {}, "3": {}, "4": {}, "5": {}, "6": {}});
+        b.store.merge("device.S", &fields!{"learning_mode" => true}, 0, 0, true);
+        b.store.merge("shared.S", &fields!{"target_temperature" => 18.0, "target_temperature_type" => "heat"}, 0, 0, true);
+        b.store.merge("schedule.S", &fields!{"days" => week.clone()}, 0, 0, true);
+        let value = |key: &str, field: &str| b.store.get(key).unwrap().value[field].clone();
+        let at = crate::demand::Local { day: 0, seconds: 30000.0 };
+        b.set_heat_control(true);
+        b.call_for_heat(r#"{"heat": true, "lease": 600}"#).unwrap();
+        let asked = chrono::Utc::now().timestamp();
+
+        b.woke_at(asked + 500, at);
+        assert_eq!(value("shared.S", "target_temperature").as_f64(), Some(crate::demand::HEAT), "the lease holds");
+        b.woke_at(asked + 600, at);
+        assert_eq!(b.heat_control.phase(), crate::demand::Phase::OnItsOwn);
+        assert_eq!(value("shared.S", "target_temperature").as_f64(), Some(20.0), "the schedule's for now");
+        assert_ne!(value("schedule.S", "days")["0"], json!({}));
+        assert_eq!(value("device.S", "learning_mode"), json!(true));
     }
 }

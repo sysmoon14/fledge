@@ -233,7 +233,6 @@ impl HeatControl {
     }
 
     /// Whether the Nest's schedule is aside: Home Assistant decides.
-    #[cfg(test)]
     pub fn holding(&self) -> bool {
         self.inner.lock().unwrap().kept.aside.is_some()
     }
