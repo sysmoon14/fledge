@@ -513,6 +513,8 @@ struct Runtime {
     /// The cards drawn are out of date (a device changed on its own
     /// screen): drawn again when the cards next show.
     cards_stale: bool,
+    /// And those behind the glance, since they were last drawn there.
+    unseen: bool,
     /// What the thermostat's own card (home) was last drawn from.
     home_from: Option<Nest>,
     /// Whether the thermostat's dial says what it's set to (machine.set_at).
@@ -643,6 +645,11 @@ fn ticker_offset(elapsed: f32, round: f32) -> f32 {
     if along < TICKER_REST { 0.0 } else { (along - TICKER_REST) * TICKER_SPEED }
 }
 
+/// How much longer the line rests at its start; none while it scrolls.
+fn ticker_rest(elapsed: f32, round: f32) -> f32 {
+    (TICKER_REST - elapsed % (TICKER_REST + round / TICKER_SPEED)).max(0.0)
+}
+
 struct Glide {
     key: String,
     plain: paint::Canvas,
@@ -683,6 +690,12 @@ const KEPT_WINDOWS: usize = 4;
 /// How long the thermostat's dial takes to change colour: slow enough to
 /// read as the heating lighting, not a switch.
 const RECOLOUR: Duration = motion::SLOW;
+
+/// How many places in the deck are kept drawn behind the glance: the card
+/// waking shows and those either side, all the chooser fits.
+const BEHIND: usize = 3;
+/// Longer than a card takes to draw on the unit, in seconds.
+const CARD_DRAWN: f32 = 0.15;
 
 /// The least time between clicks.
 const CLICK_EVERY: Duration = Duration::from_millis(45);
@@ -725,7 +738,7 @@ impl Runtime {
             scratch: vec![0; (paint::side() * paint::side() * 4) as usize], sweep: None, live: None, ticker: None, last_frame: now,
             last_check: now - Duration::from_secs(10), last_nudge: None, nlclient: false, elsewhere: false, early: Vec::new(), moved: Duration::ZERO, before_moving: Default::default(), frames: Default::default(), spent: Default::default(), paced: Default::default(), minute: Default::default(),
             pressed: None, back_chosen: None, back_since: None, native_input: now, settings_checked: now, settings_seen: 0, native_settings: false, native_off_dial: false,
-            nest_checked: now - Duration::from_secs(10), pulse: None, next_pulse: now, glide: None, force_draw: false, last_click: now, cards_stale: false, home_from: None, set_words: false, volume_view: false, progress_drawn: now, fade_next: false, options_shown: None,
+            nest_checked: now - Duration::from_secs(10), pulse: None, next_pulse: now, glide: None, force_draw: false, last_click: now, cards_stale: false, unseen: false, home_from: None, set_words: false, volume_view: false, progress_drawn: now, fade_next: false, options_shown: None,
             recolour: None, stills: HashMap::new(), now_shown: (0.0, 0.0), now_side: 1.0,
             dial: None, last_dial: now - Duration::from_secs(60), count: None, press_lit: false,
         }
@@ -1104,6 +1117,7 @@ impl Runtime {
                 // A light switched in a list shows on its card: the cards
                 // drawn again once they show, not on every frame of a dial.
                 self.cards_stale = true;
+                self.unseen = true;
             }
             if self.cards_stale && self.machine.position().is_some() {
                 self.cards_stale = false;
@@ -1192,17 +1206,26 @@ impl Runtime {
                 }
             }
             let warmed = !self.animating() && self.warm_list();
-            if !warmed && !self.animating() && self.machine.mode != Mode::Idle && !self.cards_stale {
+            let behind = self.behind();
+            if !warmed && self.quiet() && self.machine.mode != Mode::Idle && (!self.cards_stale || behind) {
                 // One card at a time while nothing moves, so the first turn
                 // finds them all drawn and up to date: those nearest what
-                // shows first.
+                // shows first. Behind the glance, only those waking shows,
+                // and in the dark none again: that would be for nobody.
                 let deck = self.machine.deck().len() as i64;
-                let at = self.view.map_or(0, |view| view.round() as i64);
-                let nearest = (0..deck).flat_map(|d| [at - d, at + d + 1]).filter(|k| (0..deck).contains(k));
+                let at = if behind { self.machine.landing() as i64 } else { self.view.map_or(0, |view| view.round() as i64) };
+                let nearest = nearest_places(at, deck, if behind { BEHIND } else { usize::MAX });
                 // No more of them than are kept: the rest are drawn as the
                 // ring comes to them.
                 let keys: Vec<usize> = nearest.map(|k| self.key(k)).filter(|&index| index != 0).take(frame_budget()).collect();
-                if let Some(&index) = keys.iter().find(|i| self.stale.contains(i) || !self.cards.contains_key(i)) {
+                let again = behind && lit && self.unseen;
+                let next = keys.iter().copied().find(|i| !self.cards.contains_key(i)
+                    || if behind { again && self.outdated(*i) } else { self.stale.contains(i) });
+                self.unseen &= !(again && next.is_none());
+                if let Some(index) = next {
+                    if behind && self.cards.contains_key(&index) {
+                        self.stale.insert(index);
+                    }
                     self.prepare_key(index);
                     // Shown, if the cards are: it may be one of those showing.
                     self.force_draw |= self.view.is_some();
@@ -1329,8 +1352,25 @@ impl Runtime {
 
     /// Whether something on the display is on its way somewhere.
     fn animating(&self) -> bool {
-        self.moving() || self.sweeping() || self.pulse.is_some() || self.gliding() || self.ticker.is_some()
+        self.ticker.is_some() || self.busy()
+    }
+
+    /// animating(), but for the glance's line.
+    fn busy(&self) -> bool {
+        self.moving() || self.sweeping() || self.pulse.is_some() || self.gliding()
             || (self.now_shown.0 - self.now_shown.1).abs() > 0.01 || self.recolour.is_some() || self.count.is_some()
+    }
+
+    /// Whether there's time to draw a card unnoticed: nothing moves, the
+    /// glance's line at rest for long enough yet.
+    fn quiet(&self) -> bool {
+        !self.busy() && self.ticker.as_ref().is_none_or(|t| ticker_rest(t.since.elapsed().as_secs_f32(), t.round) >= CARD_DRAWN)
+    }
+
+    /// Whether the cards wait unseen: the glance over them, or the display
+    /// dark.
+    fn behind(&self) -> bool {
+        matches!(self.machine.mode, Mode::Home | Mode::Glance) && self.machine.position().is_none()
     }
 
     /// The button down: what it will press lit a little, at once, before
@@ -1752,6 +1792,16 @@ impl Runtime {
             _ => None,
         };
         Some(Drawn { card: Some(card.clone()), done: self.machine.ran.is_some_and(|(ran, _)| ran == slot), progress })
+    }
+
+    /// Whether the card with frame key `index` changed since it was drawn,
+    /// more than the progress or the minute it shows, which move on by
+    /// themselves: worth drawing again unseen.
+    fn outdated(&self, index: usize) -> bool {
+        match (self.drawn.get(&index), self.source(index)) {
+            (Some(drawn), Some(source)) => drawn.card != source.card || drawn.done != source.done,
+            _ => true,
+        }
     }
 
     /// Checks each card's frame against what it would be drawn from now: a
@@ -2749,6 +2799,11 @@ impl Runtime {
     }
 }
 
+/// The `count` places nearest `at` in a deck of `deck`, itself first.
+fn nearest_places(at: i64, deck: i64, count: usize) -> impl Iterator<Item = i64> {
+    (0..deck).flat_map(move |d| [at - d, at + d + 1]).filter(move |k| (0..deck).contains(k)).take(count)
+}
+
 /// Whether the hand is ahead of a movement: the button down, or the ring
 /// turned as far as anything takes a turn for (less is only its noise).
 /// Not a turn going on from the one that woke the display into a screen it
@@ -3029,6 +3084,23 @@ mod tests {
                 {"id":"light.reading","name":"Reading","on":true,"dimmable":true,"brightness":40}]}]}"#).unwrap();
         machine.set_cards(cards, &mut vec![]);
         machine
+    }
+
+    #[test]
+    fn a_card_is_drawn_behind_the_glance_only_while_its_line_rests() {
+        // A line 360 pixels round: 1.8 s at rest, then 10 s on its way.
+        assert!((ticker_rest(0.0, 360.0) - 1.8).abs() < 1e-3);
+        assert!((ticker_rest(1.7, 360.0) - 0.1).abs() < 1e-3);
+        assert_eq!((ticker_rest(1.9, 360.0), ticker_rest(11.7, 360.0)), (0.0, 0.0), "scrolling");
+        assert!((ticker_rest(11.9, 360.0) - 1.7).abs() < 1e-3, "round again, at rest");
+    }
+
+    #[test]
+    fn the_cards_drawn_first_are_what_shows_and_its_neighbours() {
+        let places = |at, deck, count| nearest_places(at, deck, count).collect::<Vec<_>>();
+        assert_eq!(places(5, 15, BEHIND), vec![5, 6, 4]);
+        assert_eq!(places(0, 15, BEHIND), vec![0, 1, 2], "at an end: the next ones on");
+        assert_eq!(places(1, 4, usize::MAX), vec![1, 2, 0, 3], "all of them, once each");
     }
 
     #[test]

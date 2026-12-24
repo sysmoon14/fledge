@@ -1554,10 +1554,7 @@ impl Machine {
             return;
         }
         self.last_input = now;
-        let target = match self.wake_to() {
-            Wake::Card(slot) => self.place(Slot::Card(slot)),
-            Wake::Thermostat | Wake::Chooser => self.place(Slot::Thermostat),
-        };
+        let target = self.landing();
         if stage == 0 && self.mode != Mode::Chooser(target) {
             self.journey = Some((1, now));
             self.go(Mode::Chooser(target), out);
@@ -1583,6 +1580,14 @@ impl Machine {
     /// nothing until the hand pauses (wake_by).
     pub fn waking_turn(&self) -> bool {
         self.waking_turn
+    }
+
+    /// The place in the deck of the card waking shows, or shows first.
+    pub fn landing(&self) -> usize {
+        match self.wake_to() {
+            Wake::Card(slot) => self.place(Slot::Card(slot)),
+            Wake::Thermostat | Wake::Chooser => self.place(Slot::Thermostat),
+        }
     }
 
     fn wake(&mut self, out: &mut Vec<Effect>) {
