@@ -993,6 +993,10 @@ impl Machine {
         self.reported = cards.clone();
         self.wake_moved |= cards.wake() != self.cards.wake() && !self.cards.cards.is_empty();
         self.cards = cards;
+        if self.mode == Mode::Home && self.kept_dark && self.cards.far() != Far::Dark {
+            self.kept_dark = false;
+            self.dirty = true;
+        }
         // Its own ring's limits come with the cards.
         if let Some(nest) = self.nest.as_mut() {
             nest.limit(self.cards.thermostat_limits());
@@ -1353,6 +1357,7 @@ impl Machine {
         // choice waits for the next wake, and the hand takes over a journey.
         self.wake_moved = false;
         self.journey = None;
+        let was_dark = self.kept_dark;
         self.kept_dark = false;
         match (&self.mode, input) {
             (Mode::Idle, _) => return,
@@ -1396,11 +1401,13 @@ impl Machine {
             (_, Input::SettingsDone) => return,
             (_, Input::NativeBack) => return,
             (Mode::Native, _) => return,
-            (Mode::Home, _) if !lit => {
+            (Mode::Home, _) if !lit || was_dark => {
                 // Dark: the turn or press wakes the display, onto what
                 // Home Assistant chose.
-                out.push(Effect::WakeDisplay);
-                self.lighting = Some(now + LIGHTING);
+                if !lit {
+                    out.push(Effect::WakeDisplay);
+                    self.lighting = Some(now + LIGHTING);
+                }
                 self.wake_by(input, out);
                 return;
             }
@@ -3602,8 +3609,10 @@ impl Machine {
             self.last_keep = Some(now);
             out.push(Effect::KeepAwake);
         }
-        // Someone close keeps what shows, as a touch would.
-        let idle = self.near_at.filter(|_| !self.battery_low).map_or(idle, |at| idle.min(now.duration_since(at)));
+        // Someone close keeps what shows, as a touch would, unless being
+        // close does nothing here or the battery is low.
+        let idle = self.near_at.filter(|_| !self.battery_low && self.cards.near() != Near::None)
+            .map_or(idle, |at| idle.min(now.duration_since(at)));
         // Left alone, the screen times out: the cards, or a device opened
         // from them, stay until then (going back is the hand's), and the
         // journey starts again from what waking shows.
@@ -3623,6 +3632,7 @@ impl Machine {
             Mode::FocusView { .. } | Mode::Glance | Mode::Alert { .. } if focus.is_some() => None,
             _ if focus.is_some() && idle >= timeout => focus.map(|slot| Mode::FocusView { slot }),
             _ if focus.is_some() => None,
+            Mode::Glance if self.cards.far() == Far::Dark && self.cards.near() != Near::Glance && self.trial.is_none() => Some(Mode::Home),
             Mode::Glance if idle >= GLANCE_IDLE && !self.holds_screen() && !self.kept_on => Some(Mode::Home),
             Mode::Glance | Mode::Alert { .. } => None,
             Mode::Camera { slot } if kept && idle >= CAMERA_IDLE => Some(Mode::Chooser(self.place(Slot::Card(slot)))),
@@ -3635,8 +3645,8 @@ impl Machine {
         if let Some(mode) = back {
             logf!("ui: left alone {} s: {:?} times out", idle.as_secs(), self.mode);
             self.last_input = now;
-            // Kept on and nothing across the room: black, the backlight off.
-            self.kept_dark |= self.kept_on && mode == Mode::Home && self.cards.far() == Far::Dark;
+            // Nothing across the room (Far::Dark): black, the backlight off immediately.
+            self.kept_dark |= mode == Mode::Home && self.cards.far() == Far::Dark;
             self.go(mode, out);
         }
         if self.wake_moved && idle >= FOLLOW_WAKE {
@@ -6392,5 +6402,41 @@ mod tests {
         assert!(rig.machine.holds_screen() == rig.machine.rests, "Nest's dial chosen once doesn't come back without a card");
         rig.machine.set_nest(nest(serde_json::json!({})));
         assert!(rig.machine.deck().contains(&Slot::Thermostat), "a thermostat again: its card back");
+    }
+
+    #[test]
+    fn far_dark_and_near_none_stays_dark_and_cuts_backlight_on_idle() {
+        let (mut rig, _) = holding(Cards::parse(
+            r#"{"v":19,"wake":0,"cards":[{"kind":"media","id":"media_player.tv","name":"TV","state":"playing","volume":40,"title":"Movie","artist":"","sources":[]}],
+                "glance":{"offset":0},"presence":{"far":"dark","near":"none"},"card_idle":10}"#.as_bytes()
+        ).unwrap());
+        rig.lit = false;
+        rig.tick();
+        rig.lit = true;
+        rig.tick();
+        assert!(rig.machine.mode == Mode::Home && rig.machine.backlight_off(), "far motion stays dark");
+        rig.machine.sensed(Sensor::Near, rig.now, rig.lit, &mut Vec::new());
+        assert!(rig.machine.mode == Mode::Home && rig.machine.backlight_off(), "near proximity stays dark");
+        rig.turn(50);
+        assert!(matches!(rig.machine.mode, Mode::Volume { slot: 0, .. }) && !rig.machine.backlight_off(), "ring wakes onto media card");
+        rig.now += Duration::from_secs(5);
+        rig.machine.sensed(Sensor::Near, rig.now, rig.lit, &mut Vec::new());
+        rig.now += Duration::from_secs(6);
+        rig.tick();
+        assert!(rig.machine.mode == Mode::Home && rig.machine.backlight_off(), "times out straight back to dark with backlight off");
+    }
+
+    #[test]
+    fn far_dark_with_near_glance_keeps_glance_on_tick() {
+        let (mut rig, _) = holding(Cards::parse(
+            r#"{"v":19,"wake":0,"cards":[{"kind":"media","id":"media_player.tv","name":"TV","state":"idle","volume":40,"title":"","artist":"","sources":[]}],
+                "glance":{"offset":0},"presence":{"far":"dark","near":"glance"},"card_idle":10}"#.as_bytes()
+        ).unwrap());
+        rig.lit = true;
+        rig.machine.sensed(Sensor::Near, rig.now, rig.lit, &mut Vec::new());
+        assert_eq!(rig.machine.mode, Mode::Glance, "near=glance opens glance");
+        rig.now += Duration::from_secs(2);
+        rig.tick();
+        assert_eq!(rig.machine.mode, Mode::Glance, "far=dark does not evict near=glance");
     }
 }
