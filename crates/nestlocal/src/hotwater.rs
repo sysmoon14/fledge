@@ -4,9 +4,9 @@
 //! nlclient keeps it as a custom schedule (cloud.rs gives it its bucket,
 //! custom_schedule.<id>, with "mode": "hotwater") whose "intervals" list
 //! the on periods: start and end as a day (0 Monday to 6 Sunday) and
-//! seconds after midnight. A write replaces "intervals" whole, so a command
-//! changing some days rebuilds the list: days it names get new periods,
-//! the others keep theirs.
+//! seconds after midnight. A repeat list shares an interval between days.
+//! A write replaces the whole list of intervals, preserving the periods
+//! on every day the command leaves out.
 
 use serde_json::Value;
 
@@ -20,6 +20,7 @@ const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 const TOUCHED_BY_LOCAL: i64 = 4;
 
 const DAY: i64 = 24 * 3600;
+const WEEK: i64 = 7 * DAY;
 
 /// Whether a custom schedule bucket is the hot water one.
 pub fn is_hot_water(bucket: &Fields) -> bool {
@@ -31,14 +32,50 @@ fn hhmm(seconds: i64) -> String {
     format!("{:02}:{:02}", m / 60, m % 60)
 }
 
-/// (start day, start s, end day, end s) of each interval, in week order.
+/// Weekdays are Monday-based. Accept whole JSON numbers only.
+fn weekday(value: &Value) -> Option<i64> {
+    let d = value.as_f64()?;
+    (d.fract() == 0.0 && (0.0..7.0).contains(&d)).then_some(d as i64)
+}
+
+/// A repeated interval is anchored on one of its start days. Keep the
+/// day offset of its end, including a Sunday-to-Monday wrap.
+fn occurrences(i: &Value) -> Option<Vec<(i64, i64)>> {
+    let start = weekday(i.get("start_day")?)?;
+    let end = weekday(i.get("end_day")?)?;
+    let offset = (end - start).rem_euclid(7);
+    let mut days = vec![(start, end)];
+    if let Some(repeat) = i.get("repeat") {
+        let repeat = repeat.as_array()?;
+        if !repeat.is_empty() && !repeat.iter().any(|d| weekday(d) == Some(start)) {
+            return None;
+        }
+        for value in repeat {
+            let day = weekday(value)?;
+            let pair = (day, (day + offset) % 7);
+            if !days.contains(&pair) {
+                days.push(pair);
+            }
+        }
+    }
+    Some(days)
+}
+
+/// (start day, start s, end day, end s) of each occurrence, in week order.
 fn periods(bucket: &Fields) -> Vec<(i64, i64, i64, i64)> {
-    let mut v: Vec<_> = bucket.get("intervals").and_then(Value::as_array).map_or(Vec::new(), |l| {
-        l.iter().filter_map(|i| {
+    let mut v = Vec::new();
+    if let Some(list) = bucket.get("intervals").and_then(Value::as_array) {
+        for i in list {
             let n = |k| number(i.get(k)).map(|x| x as i64);
-            Some((n("start_day")?, n("start_time")?, n("end_day")?, n("end_time")?))
-        }).collect()
-    });
+            let (Some(st), Some(et)) = (n("start_time"), n("end_time")) else { continue };
+            if let Some(days) = occurrences(i) {
+                v.extend(days.into_iter().map(|(sd, ed)| (sd, st, ed, et)));
+            } else if let (Some(sd), Some(ed)) = (i.get("start_day").and_then(weekday), i.get("end_day").and_then(weekday)) {
+                // Unknown repeat encoding: show just the original anchor.
+                v.push((sd, st, ed, et));
+            }
+        }
+    }
     v.sort();
     v
 }
@@ -47,9 +84,10 @@ fn periods(bucket: &Fields) -> Vec<(i64, i64, i64, i64)> {
 /// order as {"on": "HH:MM", "off": "HH:MM"}; one that runs past midnight
 /// is listed under the day it starts, with an "off" before its "on".
 pub fn simple(bucket: &Fields) -> Value {
+    let periods = periods(bucket);
     let mut days = Fields::new();
     for (i, name) in DAYS.iter().enumerate() {
-        let list: Vec<Value> = periods(bucket).into_iter()
+        let list: Vec<Value> = periods.iter().copied()
             .filter(|(sd, ..)| *sd == i as i64)
             .map(|(_, st, _, et)| Value::Object(fields!{"on" => hhmm(st), "off" => hhmm(et)}))
             .collect();
@@ -58,23 +96,29 @@ pub fn simple(bucket: &Fields) -> Value {
     Value::Object(fields!{"days" => Value::Object(days)})
 }
 
+/// Start and end seconds from Monday, in start order. An overnight
+/// period starting on Sunday ends in the following week.
+fn spans(bucket: &Fields) -> Vec<(i64, i64)> {
+    periods(bucket).into_iter().map(|(sd, st, ed, et)| {
+        let start = sd * DAY + st;
+        let end = ed * DAY + et;
+        (start, if end <= start { end + WEEK } else { end })
+    }).collect()
+}
+
 /// Whether the schedule has hot water on at `day` (0 Monday), `now` seconds
 /// after midnight, and when that next changes ("HH:MM"), in the week ahead.
 pub fn now_and_next(bucket: &Fields, day: usize, now: i64) -> (bool, Option<String>) {
-    const WEEK: i64 = 7 * DAY;
     let at = day as i64 * DAY + now;
-    let spans: Vec<(i64, i64)> = periods(bucket).into_iter().map(|(sd, st, ed, et)| {
-        let start = sd * DAY + st;
-        let mut end = ed * DAY + et;
-        if end <= start {
-            end += WEEK;
-        }
-        (start, end)
-    }).collect();
-    // Each span, and again a week on, so one running past Sunday counts.
-    let on = spans.iter().any(|(s, e)| (*s..*e).contains(&at) || (*s..*e).contains(&(at + WEEK)));
-    let edges = spans.iter().flat_map(|(s, e)| [*s, *e, s + WEEK, e + WEEK]);
-    let next = edges.filter(|t| *t > at).min().map(hhmm);
+    let spans = spans(bucket);
+    // Compare edges on a circular week. When Sunday runs into Monday,
+    // the next edge may belong to a period that began last week.
+    let active = |t: i64| spans.iter().any(|(s, e)| (t - s).rem_euclid(WEEK) < e - s);
+    let on = active(at);
+    let next = spans.iter().flat_map(|&(s, e)| [s, e])
+        .map(|t| (t - at).rem_euclid(WEEK))
+        .filter(|&delta| delta > 0 && active(at + delta) != on)
+        .min().map(|delta| hhmm(at + delta));
     (on, next)
 }
 
@@ -111,13 +155,6 @@ fn parse(arg: &str) -> Result<Vec<DayChange>, String> {
             };
             v.push((on, if off > on { off } else { off + DAY }));
         }
-        v.sort();
-        if v.windows(2).any(|w| w[1].0 < w[0].1) {
-            return bad(&format!("{name}: periods overlap"));
-        }
-        if v.last().is_some_and(|l| l.1 > DAY + v[0].0) {
-            return bad(&format!("{name}: a period runs past the next day's first"));
-        }
         out.push((day, v));
     }
     Ok(out)
@@ -127,11 +164,27 @@ fn parse(arg: &str) -> Result<Vec<DayChange>, String> {
 /// names replaced.
 pub fn write(bucket: &Fields, arg: &str, now: i64) -> Result<Fields, String> {
     let changes = parse(arg)?;
-    let kept = bucket.get("intervals").and_then(Value::as_array).cloned().unwrap_or_default();
-    let mut intervals: Vec<Value> = kept.into_iter().filter(|i| {
-        let day = number(i.get("start_day")).map(|d| d as usize);
-        !changes.iter().any(|(d, _)| Some(*d) == day)
-    }).collect();
+    let replaced = |day: i64| changes.iter().any(|(d, _)| *d == day as usize);
+    let mut intervals = Vec::new();
+    if let Some(raw) = bucket.get("intervals") {
+        for i in raw.as_array().ok_or("invalid hot water intervals")? {
+            let days = occurrences(i).ok_or("unrecognised hot water repeat or day")?;
+            if !days.iter().any(|&(d, _)| replaced(d)) {
+                intervals.push(i.clone());
+                continue;
+            }
+            // Only detach the edited starts. Preserve metadata and keep
+            // the original anchor unless that day was itself replaced.
+            let mut remaining = days.into_iter().filter(|&(d, _)| !replaced(d)).peekable();
+            if let Some(&(sd, ed)) = remaining.peek() {
+                let mut kept = i.clone();
+                kept["start_day"] = num(sd as f64);
+                kept["end_day"] = num(ed as f64);
+                kept["repeat"] = Value::Array(remaining.map(|(d, _)| num(d as f64)).collect());
+                intervals.push(kept);
+            }
+        }
+    }
     for (day, list) in &changes {
         for (on, off) in list {
             let end_day = (*day as i64 + off / DAY) % 7;
@@ -149,7 +202,14 @@ pub fn write(bucket: &Fields, arg: &str, now: i64) -> Result<Fields, String> {
     }
     let at = |i: &Value| (number(i.get("start_day")).unwrap_or(0.0) as i64, number(i.get("start_time")).unwrap_or(0.0) as i64);
     intervals.sort_by_key(at);
-    Ok(fields!{"intervals" => Value::Array(intervals)})
+    // Check the resulting week, including repeats left on unedited days.
+    let result = fields!{"intervals" => Value::Array(intervals)};
+    let week = spans(&result);
+    let wraps = week.last().zip(week.first()).is_some_and(|(last, first)| last.1 > WEEK + first.0);
+    if wraps || week.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err("hot water periods overlap".into());
+    }
+    Ok(result)
 }
 
 /// Call for hot water: Home Assistant keeps the hot water on for as long
@@ -225,6 +285,111 @@ mod tests {
         let v = json!({"mode": "hotwater", "name": "HOTWATER", "is_built_in": true, "version": "1",
             "intervals": [i(0, 61200, 72000), i(0, 21600, 28800), i(4, 55800, 59400)]});
         v.as_object().unwrap().clone()
+    }
+
+    fn repeated_schedule() -> Fields {
+        let mut b = bucket();
+        b.insert("intervals".into(), json!([
+            {"start_day":0,"start_time":26100,"end_day":0,"end_time":27900,"repeat":[0,1,3,5]},
+            {"start_day":1,"start_time":69300,"end_day":1,"end_time":72900,"repeat":[1,3,5]}
+        ]));
+        b
+    }
+
+    #[test]
+    fn repeated_periods_are_shown_on_each_day_in_order() {
+        let s = simple(&repeated_schedule());
+        let both = json!([{"on":"07:15","off":"07:45"},{"on":"19:15","off":"20:15"}]);
+        assert_eq!(s["days"]["mon"], json!([{"on":"07:15","off":"07:45"}]));
+        for d in ["tue", "thu", "sat"] {
+            assert_eq!(s["days"][d], both, "{d}");
+        }
+        for d in ["wed", "fri", "sun"] {
+            assert_eq!(s["days"][d], json!([]), "{d}");
+        }
+    }
+
+    #[test]
+    fn repeated_periods_drive_the_next_change_too() {
+        let b = repeated_schedule();
+        assert_eq!(now_and_next(&b, 5, 19 * 3600 + 900), (true, Some("20:15".into())));
+        assert_eq!(now_and_next(&b, 5, 20 * 3600 + 900), (false, Some("07:15".into())));
+    }
+
+    #[test]
+    fn clearing_an_anchor_keeps_the_other_days() {
+        let mut b = repeated_schedule();
+        let before = simple(&b);
+        b.extend(write(&b, r#"{"mon":[]}"#, 99).unwrap());
+        let after = simple(&b);
+        assert_eq!(after["days"]["mon"], json!([]));
+        for d in &DAYS[1..] {
+            assert_eq!(after["days"][*d], before["days"][*d], "{d}");
+        }
+        assert_eq!(b["intervals"][0]["start_day"], 1);
+        assert_eq!(b["intervals"][0]["start_time"], 26100);
+        assert_eq!(b["intervals"][0]["repeat"], json!([1,3,5]));
+    }
+
+    #[test]
+    fn changing_a_non_anchor_day_removes_only_its_old_occurrences() {
+        let mut b = repeated_schedule();
+        let before = simple(&b);
+        b.extend(write(&b, r#"{"sat":[{"on":"11:00","off":"12:00"}]}"#, 99).unwrap());
+        let after = simple(&b);
+        assert_eq!(after["days"]["sat"], json!([{"on":"11:00","off":"12:00"}]));
+        for d in ["mon","tue","wed","thu","fri","sun"] {
+            assert_eq!(after["days"][d], before["days"][d], "{d}");
+        }
+        assert_eq!(b["intervals"][0]["repeat"], json!([0,1,3]));
+    }
+
+    #[test]
+    fn overnight_repeat_survives_sunday_wrap_and_anchor_edit() {
+        let mut b = bucket();
+        b.insert("intervals".into(), json!([{"start_day":5,"end_day":6,"start_time":82800,
+            "end_time":3600,"repeat":[5,6],"touched_by":1}]));
+        let at_midnight = (true, Some("01:00".into()));
+        assert_eq!(now_and_next(&b, 0, 0), at_midnight);
+        b.extend(write(&b, r#"{"sat":[]}"#, 99).unwrap());
+        assert_eq!(b["intervals"][0]["end_day"], 0);
+        assert_eq!(b["intervals"][0]["touched_by"], 1);
+        assert_eq!(now_and_next(&b, 0, 0), at_midnight);
+        assert_eq!(now_and_next(&b, 0, 3600), (false, Some("23:00".into())));
+    }
+
+    #[test]
+    fn a_repeated_overnight_period_can_touch_but_not_overlap_the_next_day() {
+        let mut b = bucket();
+        b.insert("intervals".into(), json!([{"start_day":2,"end_day":3,"start_time":82800,
+            "end_time":3600,"repeat":[2,6]}]));
+        assert!(write(&b, r#"{"mon":[{"on":"00:30","off":"01:30"}]}"#, 1).is_err());
+        assert!(write(&b, r#"{"thu":[{"on":"00:30","off":"01:30"}]}"#, 1).is_err());
+        let joined = write(&b, r#"{"mon":[{"on":"01:00","off":"02:00"}]}"#, 1).unwrap();
+        assert_eq!(now_and_next(&joined, 6, 23 * 3600), (true, Some("02:00".into())));
+        assert_eq!(now_and_next(&joined, 0, 3600), (true, Some("02:00".into())));
+    }
+
+    #[test]
+    fn absent_empty_and_duplicate_repeat_lists_do_not_duplicate_periods() {
+        let mut b = bucket();
+        b.insert("intervals".into(), json!([
+            {"start_day":0,"end_day":0,"start_time":3600,"end_time":7200},
+            {"start_day":1,"end_day":1,"start_time":3600,"end_time":7200,"repeat":[]},
+            {"start_day":2,"end_day":2,"start_time":3600,"end_time":7200,"repeat":[2,2,3,3]}
+        ]));
+        let s = simple(&b);
+        for d in &DAYS[..4] {
+            assert_eq!(s["days"][*d], json!([{"on":"01:00","off":"02:00"}]));
+        }
+        assert_eq!(write(&b, r#"{"fri":[]}"#, 99).unwrap()["intervals"], b["intervals"]);
+    }
+
+    #[test]
+    fn unknown_repeat_formats_are_not_rewritten() {
+        let mut b = bucket();
+        b.get_mut("intervals").unwrap()[0]["repeat"] = json!([0,7]);
+        assert!(write(&b, r#"{"mon":[]}"#, 99).is_err());
     }
 
     #[test]
