@@ -218,26 +218,57 @@ impl Beeper {
     }
 }
 
-/// Switches the display's backlight on or off (bl_power), leaving its
-/// brightness, which nlclient sets and lit() reads, as it is: off, a lit
-/// display is truly dark, where black pixels still glow.
-pub fn backlight(on: bool) {
-    let Ok(dir) = std::fs::read_dir("/sys/class/backlight") else { return };
-    for entry in dir.flatten() {
-        // FB_BLANK_UNBLANK, FB_BLANK_POWERDOWN.
-        if let Err(e) = std::fs::write(entry.path().join("bl_power"), if on { "0" } else { "4" }) {
-            crate::logf!("ui: backlight {}: {e}", entry.path().display());
+/// The backlights' files, each with `name` of it.
+fn backlights(name: &str) -> Vec<std::path::PathBuf> {
+    let Ok(dir) = std::fs::read_dir("/sys/class/backlight") else { return Vec::new() };
+    dir.flatten().map(|entry| entry.path().join(name)).collect()
+}
+
+fn whole(path: &Path) -> Option<u32> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn set_backlights(name: &str, to: u32) {
+    for path in backlights(name) {
+        if let Err(e) = std::fs::write(&path, to.to_string()) {
+            crate::logf!("ui: {}: {e}", path.display());
         }
     }
 }
 
-/// Whether the display is lit.
+/// Switches the display's backlight on or off (bl_power), leaving its
+/// brightness, which nlclient sets and light.rs reads, as it is: off, a lit
+/// display is truly dark, where black pixels still glow.
+pub fn backlight(on: bool) {
+    // FB_BLANK_UNBLANK, FB_BLANK_POWERDOWN.
+    set_backlights("bl_power", if on { 0 } else { 4 });
+}
+
+/// Whether the display is lit; one that can't be read counts as lit.
 pub fn lit() -> bool {
-    let Ok(dir) = std::fs::read_dir("/sys/class/backlight") else { return true };
-    dir.flatten().any(|entry| {
-        std::fs::read_to_string(entry.path().join("brightness"))
-            .ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(1) > 0
-    })
+    super::light::Panel::brightness(&Backlight).is_none_or(|b| b > 0)
+}
+
+/// The display's backlight, for light.rs.
+pub struct Backlight;
+
+impl super::light::Panel for Backlight {
+    fn brightness(&self) -> Option<u32> {
+        // One that can't be read counts as lit.
+        backlights("brightness").iter().map(|path| whole(path).unwrap_or(1)).max()
+    }
+    fn brightest(&self) -> u32 {
+        backlights("max_brightness").iter().filter_map(|path| whole(path)).max().unwrap_or(255)
+    }
+    fn set_brightness(&mut self, to: u32) {
+        set_backlights("brightness", to);
+    }
+    fn powered(&self) -> bool {
+        backlights("bl_power").iter().all(|path| whole(path).unwrap_or(0) == 0)
+    }
+    fn power_on(&mut self) {
+        backlight(true);
+    }
 }
 
 pub struct Display {
@@ -259,7 +290,8 @@ pub struct Display {
     shown: Frame,
     /// When the gen 2's nlclient was last seen drawing aside (recheck).
     checked: std::time::Instant,
-    /// Pans in a row that didn't land, on the gen 2 (check_pan).
+    /// Pans in a row that didn't land: on the gen 2 (check_pan), and on the
+    /// gen 3 (panned_away).
     missed_pans: u8,
     /// When a capture was last left for tools (CAPTURE).
     captured: Option<std::time::Instant>,
@@ -279,6 +311,7 @@ const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
 const CAPTURE_REQUEST: &str = "/var/run/unfr0zen/capture.request";
 const CAPTURE: &str = "/var/run/unfr0zen/capture.raw";
 const FBIOPAN_DISPLAY: libc::c_ulong = 0x4606;
+const FBIOBLANK: libc::c_ulong = 0x4611;
 
 fn union(a: Option<(usize, usize)>, b: Option<(usize, usize)>) -> Option<(usize, usize)> {
     match (a, b) {
@@ -395,6 +428,51 @@ impl Display {
         match &self.flip {
             Some(flip) => self.pan() != flip.pages[flip.front],
             None => false,
+        }
+    }
+
+    /// The gen 3's display found panned away from the UI's frame, `lost`, or
+    /// not. Lighting up can do it once; a third look in a row, the UI's
+    /// frames drawn between them, and its pans aren't landing: it draws on
+    /// the page that shows instead, rather than where nothing is seen.
+    pub fn panned_away(&mut self, lost: bool) {
+        if !self.turned {
+            return;
+        }
+        self.missed_pans = if lost { self.missed_pans + 1 } else { 0 };
+        if self.missed_pans < 3 {
+            return;
+        }
+        self.missed_pans = 0;
+        let shown = self.pan().min((self.len / self.stride).saturating_sub(self.side));
+        if let Some(flip) = self.flip.as_mut() {
+            crate::logf!("ui: panned to {} but {shown} shows, again and again: drawing on {shown}", flip.pages[flip.front]);
+            *flip = Flip { pages: [shown; 2], front: 0, home: 0, stale: [Some((0, self.side - 1)); 2] };
+        }
+    }
+
+    /// Unblanks the framebuffer, should something have left it blank under a
+    /// lit backlight: for a test of the screen, as it can't be read back.
+    pub fn unblank(&self) {
+        // SAFETY: FBIOBLANK takes an int by value: FB_BLANK_UNBLANK.
+        if unsafe { libc::ioctl(self.file.as_raw_fd(), FBIOBLANK as _, 0) } != 0 {
+            crate::logf!("ui: unblank: {}", std::io::Error::last_os_error());
+        }
+    }
+
+    /// The display as the kernel has it, for the report (Runtime::report).
+    pub fn report(&self) -> serde_json::Map<String, serde_json::Value> {
+        let first = |name| backlights(name).iter().find_map(|path| whole(path));
+        crate::fields!{
+            "brightness" => first("brightness"),
+            "brightness_now" => first("actual_brightness"),
+            "brightest" => first("max_brightness"),
+            "power" => first("bl_power"),
+            "size" => sys("virtual_size").ok(),
+            "page" => self.pan(),
+            "page_drawn" => self.flip.as_ref().map(|flip| flip.pages[flip.front]),
+            "pages" => self.flip.as_ref().map(|flip| if flip.pages[0] == flip.pages[1] { 1 } else { 2 }),
+            "nest_app_lights" => keeper_runs(),
         }
     }
 

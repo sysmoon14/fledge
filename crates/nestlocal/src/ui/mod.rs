@@ -22,6 +22,7 @@ mod device;
 mod film;
 mod focus;
 mod icons;
+mod light;
 mod machine;
 mod model;
 mod motion;
@@ -130,6 +131,8 @@ pub struct Ui {
     /// how many times it asked to wake it (<base>/set/screen_wake).
     keep_on: std::sync::atomic::AtomicBool,
     wakes: std::sync::atomic::AtomicU64,
+    /// How many times it asked to test it (<base>/set/test_screen).
+    tests: std::sync::atomic::AtomicU64,
     /// The battery runs low (battery.rs).
     battery_low: std::sync::atomic::AtomicBool,
     /// Home Assistant's latest notification (<base>/set/alert), counted.
@@ -207,6 +210,12 @@ impl Ui {
     /// Wakes the display onto what it wakes to, as a turn would.
     pub fn wake(&self) {
         self.wakes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Tests the display: wakes it, clearing what could keep it dark, and
+    /// reports how it stands (<base>/ui/screen).
+    pub fn test_screen(&self) {
+        self.tests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn generation(&self) -> u64 {
@@ -300,6 +309,9 @@ pub trait Sender: Send + Sync + 'static {
     /// The last minute's frames while the UI drew: the slowest, and the
     /// time a frame took on average, in ms.
     fn ui_frames(&self, _slowest_ms: u32, _typical_ms: f32) {}
+    /// How the display stands, as JSON (<base>/ui/screen, retained): who
+    /// lights it, and the kernel's word on it.
+    fn screen(&self, _report: &str) {}
     /// The Focus card's timer, as JSON (<base>/focus, retained), and what
     /// just happened to it (<base>/focus/event).
     fn focus(&self, _state: &str) {}
@@ -452,6 +464,14 @@ struct Runtime {
     seen: (u64, u64),
     /// Whether the backlight was last switched off (Machine::backlight_off).
     backlight_off: bool,
+    /// The panel's light, where nlclient doesn't see to it (light.rs).
+    light: light::Light,
+    /// When to report how the display stands, how it stood as a test began,
+    /// the tests taken (Ui::test_screen), and the report last sent.
+    report_at: Option<Instant>,
+    tested: Option<serde_json::Map<String, serde_json::Value>>,
+    tests: u64,
+    reported: Option<String>,
     /// Whether nlclient was last told the display rests (device::rest), and
     /// the owner's heartbeat, last beaten when.
     rest: bool,
@@ -697,6 +717,9 @@ const BEHIND: usize = 3;
 /// Longer than a card takes to draw on the unit, in seconds.
 const CARD_DRAWN: f32 = 0.15;
 
+/// How long after the display is lit (or not) its report is made: by then
+/// whoever lights it has.
+const REPORT_AFTER: Duration = Duration::from_millis(2500);
 /// The least time between clicks.
 const CLICK_EVERY: Duration = Duration::from_millis(45);
 
@@ -732,7 +755,7 @@ impl Runtime {
             cards: Default::default(), shrunk: Default::default(), recent: Vec::new(), pressure: crate::health::Level::Calm, zoom: 1.0,
             drawn: Default::default(), stale: Default::default(), progress_checked: Instant::now(), showed: false,
             wakes: 0, kept_on: Instant::now(),
-            alerts: 0, alarm_results: 0, glance_tries: 0, ran: None, glance_minute: 0, backlight_off: false, nest_alerts: NEST_ALERTS.load(std::sync::atomic::Ordering::Relaxed),
+            alerts: 0, alarm_results: 0, glance_tries: 0, ran: None, glance_minute: 0, backlight_off: false, light: Default::default(), report_at: None, tested: None, tests: 0, reported: None, nest_alerts: NEST_ALERTS.load(std::sync::atomic::Ordering::Relaxed),
             seen: (SEEN_FAR.load(std::sync::atomic::Ordering::Relaxed), SEEN_NEAR.load(std::sync::atomic::Ordering::Relaxed)),
             rest: false, black: false, beat: 0, last_beat: now,
             scratch: vec![0; (paint::side() * paint::side() * 4) as usize], sweep: None, live: None, ticker: None, last_frame: now,
@@ -823,7 +846,7 @@ impl Runtime {
                 self.nest_checked = now;
                 self.refresh_nest();
             }
-            let lit = device::lit();
+            let lit = self.look(now);
             let before = self.machine.mode.clone();
             let turned = !events.is_empty();
             // The ring itself, not the button: a count gives way only to the hand.
@@ -920,6 +943,21 @@ impl Runtime {
                 self.wakes = wakes;
                 logf!("ui: Home Assistant wakes the display");
                 self.machine.wake_up(now, lit, &mut effects);
+            }
+            let tests = self.ui.tests.load(std::sync::atomic::Ordering::Relaxed);
+            if tests != self.tests {
+                self.tests = tests;
+                logf!("ui: Home Assistant tests the display");
+                self.tested = Some(self.display.report());
+                self.display.unblank();
+                device::backlight(!self.backlight_off);
+                self.machine.wake_up(now, lit, &mut effects);
+                self.force_draw = true;
+                self.report_at = Some(now + REPORT_AFTER);
+            }
+            if self.report_at.is_some_and(|at| now >= at) {
+                self.report_at = None;
+                self.report();
             }
             self.machine.battery_low = self.ui.on_low_battery();
             let kept_on = self.ui.kept_on();
@@ -1107,7 +1145,9 @@ impl Runtime {
                 self.progress_checked = now;
                 dirty |= self.revalidate();
             }
-            if self.machine.owns() && self.display.lost() {
+            let lost = self.machine.owns() && self.display.lost();
+            self.display.panned_away(lost);
+            if lost {
                 // The display was panned away (as it lit): show the UI again, whole.
                 dirty = true;
                 self.live = None;
@@ -1289,6 +1329,50 @@ impl Runtime {
         let now = Instant::now();
         self.early.extend(events.into_iter().map(|event| (now, event)));
         hurries(&self.early, self.machine.waking_turn())
+    }
+
+    /// Whether the display is lit, lighting it where nlclient hasn't for
+    /// what the UI shows (light.rs). The gen 2's nlclient takes its time.
+    fn look(&mut self, now: Instant) -> bool {
+        if crate::device::current().generation == 2 {
+            return device::lit();
+        }
+        let wants = match self.machine.mode {
+            Mode::Idle | Mode::Home => light::Wants::Rest,
+            Mode::Native => light::Wants::Nest,
+            _ => light::Wants::Shown,
+        };
+        let before = (self.light.lit, self.light.powered);
+        let lit = self.light.look(wants, now, &mut device::Backlight);
+        if self.light.lit != before.0 {
+            // Whatever kept nlclient from it may have left more undone.
+            self.display.unblank();
+            self.force_draw = true;
+        }
+        let first = self.reported.is_none() && wants == light::Wants::Shown;
+        if (before != (self.light.lit, self.light.powered) || first) && self.report_at.is_none() {
+            self.report_at = Some(now + REPORT_AFTER);
+        }
+        lit
+    }
+
+    /// Tells Home Assistant how the display stands, if that's news.
+    fn report(&mut self) {
+        let mode = format!("{:?}", self.machine.mode);
+        let mut report = crate::fields!{
+            "lit_by" => if self.light.ours() { "fledge" } else { "nest" },
+            "shows" => mode.split(|c: char| !c.is_alphanumeric()).next().unwrap_or(""),
+            "lit_by_fledge" => self.light.lit,
+            "power_restored" => self.light.powered,
+        };
+        report.extend(self.display.report());
+        if let Some(before) = self.tested.take() {
+            report.insert("before_test".into(), before.into());
+        }
+        let report = serde_json::Value::Object(report).to_string();
+        logf!("ui: the display: {report}");
+        self.sender.screen(&report);
+        self.reported = Some(report);
     }
 
     /// Adds an animation's frames to this minute's, and a minute on, sends

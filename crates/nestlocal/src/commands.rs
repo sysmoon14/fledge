@@ -53,7 +53,7 @@ fn heats(name: &str, arg: &str) -> bool {
 /// to a dark screen, and one that lights it says so itself
 /// (ui::device::wake_display).
 fn lights(name: &str) -> bool {
-    matches!(name, "screen_wake" | "screen_on" | "alert" | "focus" | "alarm_result" | "glance_try")
+    matches!(name, "screen_wake" | "test_screen" | "screen_on" | "alert" | "focus" | "alarm_result" | "glance_try")
 }
 
 /// Whether a command would move the target or mode away from what Home
@@ -223,6 +223,10 @@ impl Bridge {
         }
         if name == "screen_wake" {
             self.ui.wake();
+            return;
+        }
+        if name == "test_screen" {
+            self.ui.test_screen();
             return;
         }
         if name == "heat_control" {

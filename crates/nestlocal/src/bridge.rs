@@ -100,11 +100,11 @@ const SENSOR_ENTITIES: [(&str, &str); 3] = [("sensor", "external_temperature"), 
 /// What stays announced while the Nest isn't a thermostat (role.rs): what
 /// it senses and what keeps it, besides the motion sensors; nothing that
 /// controls or reports heating.
-const PANEL_ENTITIES: [&str; 25] = ["wwn_boiler_option", "current_temperature", "current_humidity", "backplate_temperature", "battery_level",
+const PANEL_ENTITIES: [&str; 27] = ["wwn_boiler_option", "current_temperature", "current_humidity", "backplate_temperature", "battery_level",
     "battery_low", "rssi", "local_ip", "occupancy", "light_level", "infrared_light", "external_power", "backplate_input_voltage",
     "temperature_scale", "act_as_thermostat",
     "memory_used", "memory_left", "nest_page_faults", "memory_pressure", "cards_paused", "resume_cards",
-    "nest_app_restarts", "nest_app_trouble", "ui_frame_typical", "ui_frame_slowest"];
+    "nest_app_restarts", "nest_app_trouble", "ui_frame_typical", "ui_frame_slowest", "screen_lit_by", "test_screen"];
 
 /// Whether the entity `key` stays announced while the Nest isn't a thermostat.
 fn on_a_panel(key: &str) -> bool {
@@ -146,6 +146,8 @@ pub struct Bridge {
     battery: Mutex<crate::battery::Battery>,
     /// The Focus card's timer as the UI last told it, for a new connection.
     focus: Mutex<Option<String>>,
+    /// How the display stands, as the UI last said, for the same.
+    screen: Mutex<Option<String>>,
     /// Home Assistant's home screen cards (ui/).
     pub ui: Arc<crate::ui::Ui>,
     /// The releases the update entity offers, with -update-repo (update.rs).
@@ -187,6 +189,7 @@ impl Bridge {
             power: Default::default(),
             battery: Default::default(),
             focus: Mutex::new(None),
+            screen: Mutex::new(None),
             ui: Default::default(),
             updates: OnceLock::new(),
             me: me.clone(),
@@ -601,6 +604,9 @@ impl Bridge {
         self.publish_power(power);
         if let Some(state) = &*self.focus.lock().unwrap() {
             self.publish_focus(state);
+        }
+        if let Some(report) = &*self.screen.lock().unwrap() {
+            self.publish(&format!("{}/ui/screen", self.base), true, report.as_bytes());
         }
     }
 
@@ -1031,6 +1037,27 @@ impl Bridge {
                 "icon" => icon,
             });
         }
+
+        // Who lights the display for what the UI shows: Nest's app, or Fledge
+        // where it doesn't (ui/light.rs); and a test of it, to report.
+        let screen = format!("{}/ui/screen", self.base);
+        add("sensor", "screen_lit_by", "Screen lit by", fields!{
+            "state_topic" => screen.clone(),
+            "value_template" => "{{ value_json.lit_by }}",
+            "json_attributes_topic" => screen,
+            "device_class" => "enum",
+            "options" => vec!["nest", "fledge"],
+            "entity_category" => "diagnostic",
+            "enabled_by_default" => false,
+            "icon" => "mdi:monitor-eye",
+        });
+        add("button", "test_screen", "Test screen", fields!{
+            "command_topic" => format!("{set}test_screen"),
+            "state_topic" => Value::Null,
+            "entity_category" => "diagnostic",
+            "enabled_by_default" => false,
+            "icon" => "mdi:monitor-shimmer",
+        });
 
         // nlclient's restarts (nest_app.rs), on both generations.
         let nest_app = format!("{}/nest_app", self.base);
@@ -1611,6 +1638,11 @@ impl crate::ui::Sender for Bridge {
     fn ui_frames(&self, slowest_ms: u32, typical_ms: f32) {
         let payload = serde_json::json!({"slowest": slowest_ms, "typical": (typical_ms * 10.0).round() / 10.0}).to_string();
         self.publish(&format!("{}/ui/frames", self.base), true, payload.as_bytes());
+    }
+
+    fn screen(&self, report: &str) {
+        *self.screen.lock().unwrap() = Some(report.into());
+        self.publish(&format!("{}/ui/screen", self.base), true, report.as_bytes());
     }
 
     fn focus(&self, state: &str) {
@@ -2207,6 +2239,9 @@ pub mod tests {
                     _ => unreachable!(),
                 };
                 ("nestlocal/S/nest_app", fields)
+            } else if c["state_topic"] == json!("nestlocal/S/ui/screen") {
+                // The UI's own, as Runtime::report has it.
+                ("nestlocal/S/ui/screen", fields!{"lit_by" => "nest"})
             } else {
                 ("nestlocal/S/state", s.clone())
             };
@@ -2225,7 +2260,7 @@ pub mod tests {
                 if k.ends_with("command_topic") {
                     let name = v.strip_prefix("nestlocal/S/set/").unwrap_or_else(|| panic!("{topic}: {k} {v}"));
                     // Not a bucket's: commands.rs takes it before fields.
-                    if ["external_temperature_option", "act_as_thermostat", "wwn_boiler_option", "heat_control"].contains(&name) {
+                    if ["external_temperature_option", "act_as_thermostat", "wwn_boiler_option", "heat_control", "test_screen"].contains(&name) {
                         continue;
                     }
                     let arg = match name {
