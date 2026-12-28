@@ -239,7 +239,9 @@ fn still_part_key(screen: &Screen) -> Option<String> {
         }
         Screen::LightWarmth { light, .. } => Some(format!("warmth {}", light.id)),
         Screen::LightHue { light, .. } => Some(format!("hue {}", light.id)),
-        Screen::Volume { card, .. } => Some(format!("volume {} {} {}", card.name, card.state, card.muted)),
+        // (Its album art told apart by which it is, where it's behind it.)
+        Screen::Volume { card, .. } => Some(format!("volume {} {} {} {:?}", card.name, card.state, card.muted,
+                                                    model::Pic(card.cover().cloned()))),
         Screen::CoverSet { card, .. } => Some(format!("cover {} {} {} {} {}", card.id, card.name, card.icon, card.state,
                                                      card.positionable)),
         Screen::FanSet { card, on, value } => {
@@ -957,8 +959,35 @@ fn climate_moving(p: &mut Canvas, mut live: Option<&mut paint::Live>, fonts: &Fo
 /// How wide a media card's progress bar is.
 pub const PROGRESS_WIDTH: f32 = 180.0;
 
+/// Album art over the whole display, with room for the words under it and
+/// the ring round it; and behind the volume's number.
+const COVER_CARD: paint::Shade = paint::Shade { open: 0.95, words: 0.26, ring: 0.34 };
+const COVER_DIAL: paint::Shade = paint::Shade { open: 0.34, words: 0.26, ring: 0.26 };
+
+/// A media card's face where its album art fills it. Kept from one draw to
+/// the next, as an opened card is drawn each second while it plays.
+fn cover_face(art: &std::sync::Arc<model::Art>) -> Canvas {
+    thread_local! {
+        static KEPT: std::cell::RefCell<Option<(std::sync::Arc<model::Art>, Canvas)>> = const { std::cell::RefCell::new(None) };
+    }
+    let blank = paint::canvas(BLACK);
+    KEPT.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        match &*kept {
+            Some((of, face)) if std::sync::Arc::ptr_eq(of, art) && face.alike(&blank) => face.clone(),
+            _ => {
+                let mut p = blank;
+                paint::cover(&mut p, &art.rgb, art.size, &COVER_CARD);
+                *kept = Some((art.clone(), p.clone()));
+                p
+            }
+        }
+    })
+}
+
 fn media_card(fonts: &Fonts, card: &MediaCard, volume: Option<u8>, progress: Option<f32>) -> Canvas {
-    let mut p = paint::face(BLACK);
+    let cover = card.cover();
+    let mut p = cover.map_or_else(|| paint::face(BLACK), cover_face);
     let playing = card.state == "playing";
     let lit = volume.map(|v| paint::tick_at(v as f32 / 100.0));
     paint::ring(&mut p, |i| match lit {
@@ -970,6 +999,8 @@ fn media_card(fonts: &Fonts, card: &MediaCard, volume: Option<u8>, progress: Opt
     let accent = if playing { MEDIA } else { GREY };
     // With album art, the art in place of the name and icon.
     let top = match &card.art {
+        // Behind it all: the words where they'd be under a small one.
+        Some(_) if cover.is_some() => 274.0,
         Some(art) if paint::fledge() => {
             // Fledge's: smaller, rounder, inside the arc.
             let side = (art.size as f32).min(176.0);
@@ -993,7 +1024,7 @@ fn media_card(fonts: &Fonts, card: &MediaCard, volume: Option<u8>, progress: Opt
     let mut below = top + 76.0;
     if let Some(done) = progress {
         let (x, y) = (HALF - PROGRESS_WIDTH / 2.0, top + 57.0);
-        paint::pill(&mut p, x, y, PROGRESS_WIDTH, 8.0, colour(DIM));
+        paint::pill(&mut p, x, y, PROGRESS_WIDTH, 8.0, if cover.is_some() { alpha(WHITE, 0.3) } else { colour(DIM) });
         let width = (PROGRESS_WIDTH * done).max(8.0);
         paint::pill(&mut p, x, y, width, 8.0, colour(if playing { MEDIA } else { GREY }));
         below += 14.0;
@@ -1004,9 +1035,12 @@ fn media_card(fonts: &Fonts, card: &MediaCard, volume: Option<u8>, progress: Opt
         (false, true) => String::new(),
         (false, false) => card.artist.clone(),
     };
-    line(&mut p, fonts, below, &under, if card.muted { ACTION } else { GREY });
+    line(&mut p, fonts, below, &under, if card.muted { ACTION } else if cover.is_some() { ON_COVER } else { GREY });
     p
 }
+
+/// Quiet words over a picture: lighter than on black.
+const ON_COVER: [u8; 3] = [214, 218, 224];
 
 /// Scenes' and scripts' accent: a warm gold.
 const ACTION: [u8; 3] = [255, 196, 87];
@@ -1751,13 +1785,20 @@ fn big_text_on(pixmap: &mut Canvas, live: Option<&mut paint::Live>, fonts: &Font
 
 fn volume_still(fonts: &Fonts, card: &MediaCard, parked: Parked) -> Canvas {
     let mut p = paint::face(BLACK);
-    label(&mut p, fonts, 150.0, &card.name, if card.muted { GREY } else { MEDIA });
+    let quiet = match card.cover() {
+        Some(art) => {
+            paint::cover(&mut p, &art.rgb, art.size, &COVER_DIAL);
+            ON_COVER
+        }
+        None => GREY,
+    };
+    label(&mut p, fonts, 150.0, &card.name, if card.muted { quiet } else { MEDIA });
     if card.muted {
         line(&mut p, fonts, 332.0, tr!("media.muted"), ACTION);
     }
-    if !parked.as_ref().is_some_and(|edge| parked_words(&mut p, fonts, edge, PARKED_WORDS, GREY)) {
+    if !parked.as_ref().is_some_and(|edge| parked_words(&mut p, fonts, edge, PARKED_WORDS, quiet)) {
         let action = if card.state == "playing" { tr!("media.hold_pause") } else { tr!("media.hold_play") };
-        line(&mut p, fonts, 366.0, action, GREY);
+        line(&mut p, fonts, 366.0, action, quiet);
     }
     p
 }
@@ -2008,7 +2049,13 @@ pub fn glance_words(p: &mut Canvas, still: &Canvas, fonts: &Fonts, at: &GlanceIn
 }
 
 /// The glance without the words of a pill line that scrolls (glance_words).
+/// The night's own is as dim as it says, whatever the cards are; a face
+/// turned to is a card as any other.
 pub fn glance_still(fonts: &Fonts, at: &GlanceIn) -> Canvas {
+    if at.glance.night { paint::by_day(|| glance_drawn(fonts, at)) } else { glance_drawn(fonts, at) }
+}
+
+fn glance_drawn(fonts: &Fonts, at: &GlanceIn) -> Canvas {
     let glance = at.glance;
     let background = match (glance.layout, at.nest) {
         (Layout::Temp, Some(nest)) if glance.colour.unwrap_or(true) => match nest.card.action.as_str() {
@@ -3142,6 +3189,74 @@ mod tests {
             let differ = canvas.pixmap.data().iter().zip(whole.pixmap.data()).filter(|(a, b)| a.abs_diff(**b) > 2).count();
             assert_eq!(differ, 0, "{theme:?}: {differ} bytes differ");
         }
+    }
+
+    fn speaker(full: bool, size: u32, shade: u8) -> super::MediaCard {
+        use super::super::model::{Art, Card};
+        let cards = Cards::parse(format!(r#"{{"cards":[{{"kind":"media","id":"media_player.kitchen","name":"Kitchen","state":"playing",
+            "title":"Song","artist":"Band","volume":35,"full_art":{full}}}]}}"#).as_bytes()).unwrap();
+        let Some(Card::Media(card)) = cards.cards.into_iter().next() else { panic!() };
+        super::MediaCard { art: Some(std::sync::Arc::new(Art { size, rgb: vec![shade; (size * size * 3) as usize], alpha: None })), ..card }
+    }
+
+    /// Album art fills the display only where it's asked to and there's one
+    /// that size, and is dark enough under the words for white ones on a
+    /// white picture.
+    #[test]
+    fn full_screen_art_leaves_its_words_readable() {
+        use super::super::paint;
+        use super::Screen;
+        let fonts = paint::Fonts::built_in();
+        let seen = |card: &super::MediaCard, x: u32, y: u32| {
+            let p = super::draw(&fonts, &Screen::MediaCard { card, volume: None, progress: None }, None);
+            p.rgb_upright()[(3 * (y * p.side() + x)) as usize]
+        };
+        let (full, small, unasked) = (speaker(true, 480, 255), speaker(true, 168, 255), speaker(false, 480, 255));
+        assert!(full.cover().is_some() && small.cover().is_none() && unasked.cover().is_none());
+        assert!(seen(&full, 130, 120) > 200, "the picture, out past where a small one ends");
+        assert_eq!(seen(&small, 130, 120), 0, "a small one stays in the middle");
+        // White on it at 4.5:1 or better: its luminance under 0.183, so 118 of 255.
+        for y in [300, 316, 364, 390] {
+            assert!(seen(&full, 130, y) < 118, "{} at {y}", seen(&full, 130, y));
+        }
+        let dial = super::still(&fonts, &Screen::Volume { card: &full, value: 35 });
+        assert!((40..118).contains(&dial.rgb_upright()[(3 * (240 * dial.side() + 130)) as usize]), "behind the number, dark");
+        // The next track's art, or none, is another dial to draw.
+        let key = |card: &super::MediaCard| super::still_key(&Screen::Volume { card, value: 35 });
+        assert_eq!(key(&full), key(&full.clone()));
+        assert_ne!(key(&full), key(&speaker(true, 480, 255)));
+        assert_eq!(key(&small), key(&unasked), "none behind it: nothing to tell apart");
+    }
+
+    /// At night every colour is dimmer, blue the most, whichever way it's
+    /// drawn; the night's own glance is as dim as it says, and by day all is
+    /// as it was.
+    #[test]
+    fn the_night_dims_the_cards_and_leaves_the_glance_its_own() {
+        use super::super::paint;
+        use super::Screen;
+        let fonts = paint::Fonts::built_in();
+        let card = speaker(true, 480, 200);
+        let screens = [Screen::MediaCard { card: &card, volume: None, progress: Some(0.5) }, Screen::Volume { card: &card, value: 35 }];
+        let drawn = || -> Vec<Vec<u8>> { screens.iter().map(|s| super::draw(&fonts, s, None).rgb_upright()).collect() };
+        let day = drawn();
+        paint::set_night(Some(0.6));
+        for (day, night) in day.iter().zip(drawn()) {
+            for (k, share) in [0.6, 0.6 * 0.774, 0.6 * 0.516].into_iter().enumerate() {
+                let far = day.iter().zip(&night).skip(k).step_by(3).map(|(d, n)| (*d as f32 * share - *n as f32).abs()).fold(0.0, f32::max);
+                assert!(far <= 5.0, "channel {k}: {far} out");
+            }
+        }
+        // (The clock's; drawn with the night on and off.)
+        let own = glance(r#"{"night":true,"dim":true,"dim_level":0.4}"#);
+        let face = glance(r#"{}"#);
+        let draw = |glance: &Glance| super::draw(&fonts, &Screen::Glance { at: GlanceIn { glance, cards: &[], nest: None, now: NOW } }, None).rgb_upright();
+        let (own_night, face_night) = (draw(&own), draw(&face));
+        paint::set_night(None);
+        assert!(own_night == draw(&own), "the night's glance: once, by its own level");
+        let brightest = |rgb: &[u8]| *rgb.iter().max().unwrap();
+        assert!(brightest(&face_night) <= 154 && brightest(&draw(&face)) > 240, "a face turned to: dimmed as a card");
+        assert!(day == drawn(), "by day again");
     }
 
     /// Sunday 8 November 2026, 21:13 UTC.

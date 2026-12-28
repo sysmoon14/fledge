@@ -100,14 +100,52 @@ pub enum Theme {
     Fledge,
 }
 
+#[cfg(not(test))]
 static THEME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+// In tests each thread has its own, so one switching it doesn't change what
+// another is drawing.
+#[cfg(test)]
+thread_local! {
+    static THEME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub fn set_theme(theme: Theme) {
-    THEME.store(theme == Theme::Fledge, std::sync::atomic::Ordering::Relaxed);
+    let fledge = theme == Theme::Fledge;
+    #[cfg(not(test))]
+    THEME.store(fledge, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    THEME.with(|shown| shown.set(fledge));
 }
 
 pub fn fledge() -> bool {
-    THEME.load(std::sync::atomic::Ordering::Relaxed)
+    #[cfg(not(test))]
+    return THEME.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    THEME.with(|shown| shown.get())
+}
+
+thread_local! {
+    static NIGHT: std::cell::Cell<Night> = const { std::cell::Cell::new(None) };
+}
+
+/// Each channel's share (of 256) of what's drawn at night; None by day.
+type Night = Option<[u16; 3]>;
+
+/// Draws dimmer and warmer from now on, `level` (0.1 to 1) as bright, as
+/// the night's glance is; as it is with None. Each canvas is made for the
+/// day or the night, and every colour drawn on it goes with that, so what's
+/// drawn at night costs no more than by day. Kept for this thread: the UI's.
+pub fn set_night(level: Option<f32>) {
+    NIGHT.with(|night| night.set(level.map(|level| warm_dim_scale(level).map(|share| (share * 256.0).round() as u16))));
+}
+
+/// `draw` with the night left out: for the glance, which has its own.
+pub fn by_day<T>(draw: impl FnOnce() -> T) -> T {
+    let night = NIGHT.with(|night| night.replace(None));
+    let drawn = draw();
+    NIGHT.with(|kept| kept.set(night));
+    drawn
 }
 
 /// Fledge's face, its ring's track, and its list highlight.
@@ -181,9 +219,10 @@ pub fn face(background: [u8; 3]) -> Canvas {
         // Nothing to glow: plain black, no cached copy to keep.
         return canvas(BLACK);
     }
-    type Key = ([u8; 3], bool, u32, u8);
+    type Key = ([u8; 3], bool, u32, u8, Night);
     static FACES: std::sync::Mutex<Vec<(Key, Canvas)>> = std::sync::Mutex::new(Vec::new());
-    let key = (background, PANEL.load(std::sync::atomic::Ordering::Relaxed), side(), style as u8);
+    let key = (background, PANEL.load(std::sync::atomic::Ordering::Relaxed), side(), style as u8,
+               NIGHT.with(|night| night.get()));
     let mut faces = FACES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, face)) = faces.iter().find(|(k, _)| *k == key) {
         return face.clone();
@@ -317,21 +356,44 @@ pub struct Canvas {
     panel: bool,
     /// Its side in pixels: SIZE, or a smaller panel's.
     side: u32,
+    /// Drawn for the night (set_night).
+    night: Night,
 }
 
 impl Canvas {
-    /// A colour as this canvas stores it.
-    fn rgb(&self, [r, g, b]: [u8; 3]) -> [u8; 3] {
+    /// Red, green and blue in the order this canvas stores them.
+    fn ordered<T>(&self, [r, g, b]: [T; 3]) -> [T; 3] {
         if self.panel { [b, g, r] } else { [r, g, b] }
     }
 
+    /// A colour as this canvas stores it, dimmer and warmer at night.
+    fn rgb(&self, c: [u8; 3]) -> [u8; 3] {
+        self.ordered(match self.night {
+            Some(night) => [0, 1, 2].map(|k| (c[k] as u16 * night[k] / 256) as u8),
+            None => c,
+        })
+    }
+
     fn colour(&self, c: Color) -> Color {
+        let c = match self.night {
+            Some(night) => {
+                let [r, g, b] = [(c.red(), night[0]), (c.green(), night[1]), (c.blue(), night[2])].map(|(v, share)| v * share as f32 / 256.0);
+                Color::from_rgba(r, g, b, c.alpha()).unwrap_or(c)
+            }
+            None => c,
+        };
         if self.panel { Color::from_rgba(c.blue(), c.green(), c.red(), c.alpha()).unwrap_or(c) } else { c }
     }
 
     /// Pixels a unit: 1, or less on a smaller panel.
     pub fn scale(&self) -> f32 {
         self.side as f32 / SIZE as f32
+    }
+
+    /// Whether `other` is made the same way: its layout, its size, and for
+    /// the day or the same night.
+    pub fn alike(&self, other: &Canvas) -> bool {
+        (self.panel, self.side, self.night) == (other.panel, other.side, other.night)
     }
 
     /// Its side in pixels.
@@ -404,7 +466,7 @@ impl Canvas {
     pub fn from_frame(frame: Vec<u8>) -> Canvas {
         let side = ((frame.len() / 4) as f64).sqrt().round() as u32;
         Canvas { pixmap: Pixmap::from_vec(frame, tiny_skia::IntSize::from_wh(side, side).expect("a side")).expect("a square frame"),
-                 panel: false, side }
+                 panel: false, side, night: None }
     }
 }
 
@@ -453,7 +515,8 @@ pub fn preview_at(side: u32) {
 }
 
 fn canvas_sized(background: [u8; 3], panel: bool, side: u32) -> Canvas {
-    let mut canvas = Canvas { pixmap: Pixmap::new(side, side).expect("a panel's side"), panel, side };
+    let mut canvas = Canvas { pixmap: Pixmap::new(side, side).expect("a panel's side"), panel, side,
+                              night: NIGHT.with(|night| night.get()) };
     let background = canvas.rgb(background);
     canvas.pixmap.fill(colour(background));
     canvas
@@ -1085,6 +1148,43 @@ pub fn picture_over(canvas: &mut Canvas, rgb: &[u8], alpha: Option<&[u8]>, size:
     }
 }
 
+/// How a picture filling the display is darkened, for what's drawn over it
+/// to read on any picture: how bright it stays (0..1) in the open, down
+/// where the words are, and under the ring.
+pub struct Shade {
+    pub open: f32,
+    pub words: f32,
+    pub ring: f32,
+}
+
+/// Where a Shade's words start and are fully dark, down the display, and
+/// its ring, out from the middle.
+const SHADE_WORDS: [f32; 2] = [170.0, 300.0];
+const SHADE_RING: [f32; 2] = [160.0, 200.0];
+
+/// A square RGB picture `size` wide over the whole canvas, darkened by `shade`.
+pub fn cover(canvas: &mut Canvas, rgb: &[u8], size: u32, shade: &Shade) {
+    picture(canvas, rgb, size, CENTRE, CENTRE, 0.0);
+    let (s, side) = (canvas.scale(), canvas.side);
+    let between = |at: f32, [from, to]: [f32; 2]| {
+        let t = ((at - from) / (to - from)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    for y in 0..side {
+        let down = (y as f32 + 0.5) / s;
+        let row = shade.open + (shade.words - shade.open) * between(down, SHADE_WORDS);
+        for x in 0..side {
+            let (dx, dy) = ((x as f32 + 0.5) / s - CENTRE, down - CENTRE);
+            let out = between((dx * dx + dy * dy).sqrt(), SHADE_RING);
+            let keep = ((row + (shade.ring.min(row) - row) * out) * 256.0) as u16;
+            let at = canvas.at(x, y);
+            for v in &mut canvas.pixmap.data_mut()[at..at + 3] {
+                *v = (*v as u16 * keep / 256) as u8;
+            }
+        }
+    }
+}
+
 /// A square RGB picture `size` wide drawn `side` wide (smaller), each pixel
 /// the average of those it covers, centred on (cx, cy), corners rounded.
 pub fn picture_scaled(canvas: &mut Canvas, rgb: &[u8], size: u32, side: u32, cx: f32, cy: f32, radius: f32) {
@@ -1198,7 +1298,7 @@ pub fn warmed(c: [u8; 3], level: f32) -> [u8; 3] {
 /// The whole canvas dimmer and warmer: the glance at night.
 pub fn warm_dim(canvas: &mut Canvas, level: f32) {
     let warm = warm_dim_scale(level);
-    let scale = canvas.rgb([0, 1, 2]).map(|k| warm[k as usize]);
+    let scale = canvas.ordered(warm);
     for pixel in canvas.pixmap.data_mut().as_chunks_mut::<4>().0 {
         for k in 0..3 {
             pixel[k] = (pixel[k] as f32 * scale[k]) as u8;
@@ -1623,7 +1723,7 @@ fn icon_mask(icon: Icon, size: f32) -> (usize, Vec<u8>) {
 fn panel_canvas(frame: &mut Vec<u8>) -> Option<Canvas> {
     let side = side();
     let pixmap = Pixmap::from_vec(std::mem::take(frame), tiny_skia::IntSize::from_wh(side, side)?)?;
-    Some(Canvas { pixmap, panel: true, side })
+    Some(Canvas { pixmap, panel: true, side, night: NIGHT.with(|night| night.get()) })
 }
 
 /// A hint on a frame for the panel (device::Frame): a pill low on the

@@ -94,7 +94,9 @@ use crate::tr;
 ///      own thermostat_rooms (each with its unit)
 ///  19  the fan card (kind "fan": its speed on the ring; direction,
 ///      oscillation and presets on its menu)
-pub const PROTOCOL: u32 = 19;
+///  20  album art filling a media card (full_art); everything drawn dimmer
+///      and warmer at night (night_dim)
+pub const PROTOCOL: u32 = 20;
 
 /// The alerts the Nest has shown, as its log tells them (motion.rs):
 /// each hands it its own screen until it's done.
@@ -470,6 +472,8 @@ struct Runtime {
     /// the tests taken (Ui::test_screen), and the report last sent.
     report_at: Option<Instant>,
     tested: Option<serde_json::Map<String, serde_json::Value>>,
+    /// What it's drawn for: the night, this bright, or the day.
+    night_dim: Option<f32>,
     tests: u64,
     reported: Option<String>,
     /// Whether nlclient was last told the display rests (device::rest), and
@@ -755,7 +759,7 @@ impl Runtime {
             cards: Default::default(), shrunk: Default::default(), recent: Vec::new(), pressure: crate::health::Level::Calm, zoom: 1.0,
             drawn: Default::default(), stale: Default::default(), progress_checked: Instant::now(), showed: false,
             wakes: 0, kept_on: Instant::now(),
-            alerts: 0, alarm_results: 0, glance_tries: 0, ran: None, glance_minute: 0, backlight_off: false, light: Default::default(), report_at: None, tested: None, tests: 0, reported: None, nest_alerts: NEST_ALERTS.load(std::sync::atomic::Ordering::Relaxed),
+            alerts: 0, alarm_results: 0, glance_tries: 0, ran: None, glance_minute: 0, backlight_off: false, night_dim: None, light: Default::default(), report_at: None, tested: None, tests: 0, reported: None, nest_alerts: NEST_ALERTS.load(std::sync::atomic::Ordering::Relaxed),
             seen: (SEEN_FAR.load(std::sync::atomic::Ordering::Relaxed), SEEN_NEAR.load(std::sync::atomic::Ordering::Relaxed)),
             rest: false, black: false, beat: 0, last_beat: now,
             scratch: vec![0; (paint::side() * paint::side() * 4) as usize], sweep: None, live: None, ticker: None, last_frame: now,
@@ -832,7 +836,17 @@ impl Runtime {
             if self.ui.generation() != self.generation {
                 let (generation, cards) = self.ui.snapshot();
                 self.generation = generation;
+                let night = cards.night_dim();
                 self.machine.set_cards(cards, &mut effects);
+                if night != self.night_dim {
+                    self.night_dim = night;
+                    logf!("ui: {}", match night {
+                        Some(level) => format!("night: drawn at {:.0}%", level * 100.0),
+                        None => "day: drawn as it is".into(),
+                    });
+                    paint::set_night(night);
+                    self.draw_afresh();
+                }
                 self.revalidate();
                 // A notification's picture may come after it.
                 let key = self.machine.alert.as_ref().and_then(|a| a.picture.clone());
@@ -1923,6 +1937,21 @@ impl Runtime {
         }
     }
 
+    /// Nothing drawn so far is right any more (another theme, the night
+    /// come or gone): all of it is drawn again.
+    fn draw_afresh(&mut self) {
+        self.forget_all();
+        self.stills.clear();
+        self.live = None;
+        self.glide = None;
+        self.ticker = None;
+        self.recolour = None;
+        if self.machine.own_thermostat() && self.home.is_some() {
+            self.draw_home();
+        }
+        self.force_draw = true;
+    }
+
     /// Forgets the frames of the card with key `index`.
     fn forget(&mut self, index: usize) {
         self.recent.retain(|&key| key != index);
@@ -2213,15 +2242,7 @@ impl Runtime {
                 }
                 paint::set_theme(if fledge { paint::Theme::Fledge } else { paint::Theme::Nest });
                 logf!("ui: the {} theme", if fledge { "Fledge" } else { "Nest" });
-                // Everything drawn so far is in the other theme.
-                self.forget_all();
-                self.stills.clear();
-                self.live = None;
-                self.glide = None;
-                if self.machine.own_thermostat() && self.home.is_some() {
-                    self.draw_home();
-                }
-                self.force_draw = true;
+                self.draw_afresh();
             }
             Effect::OpenNestSettings => {
                 self.native_off_dial = false;
@@ -4224,6 +4245,24 @@ mod shots {
         let rgb = (0..size * size).flat_map(|i| [(i % size * 255 / size) as u8, (i / size * 255 / size) as u8, 160]);
         with_art.art = Some(Arc::new(Art { size, rgb: rgb.collect(), alpha: None }));
         save(&screens::draw(&fonts, &Screen::MediaCard { card: &with_art, volume: None, progress: Some(0.4) }, None), &format!("{out}/3b-art.png"));
+        // It filling the display, on a busy bright picture: opened, turned,
+        // and in the night.
+        with_art.full_art = true;
+        with_art.art = Some(Arc::new(match std::env::var("UNFR0ZEN_UI_ART") {
+            Ok(path) => Art::decode(&std::fs::read(path).unwrap()).unwrap(),
+            Err(_) => Art { size: 480, rgb: (0..480 * 480).flat_map(|i| {
+                let (x, y) = (i % 480, i / 480);
+                if (x / 40 + y / 40) % 2 == 0 { [250, 250, 245] } else { [(x / 2) as u8, 120, (y / 2) as u8] }
+            }).collect(), alpha: None },
+        }));
+        for (name, night) in [("", None), ("-night", Some(0.6))] {
+            paint::set_night(night);
+            save(&screens::draw(&fonts, &Screen::MediaCard { card: &with_art, volume: None, progress: Some(0.4) }, None), &format!("{out}/3c-full{name}.png"));
+            save(&screens::draw(&fonts, &Screen::Volume { card: &with_art, value: 35 }, None), &format!("{out}/3d-full-volume{name}.png"));
+            save(&screens::draw(&fonts, &Screen::LightsCard { card: lights }, None), &format!("{out}/3e-lights{name}.png"));
+            save(&screens::draw(&fonts, &Screen::NestCard { nest: Cow::Owned(Nest::of_card(climate)), now: 0.0 }, None), &format!("{out}/3f-climate{name}.png"));
+        }
+        paint::set_night(None);
         let state = |extra: serde_json::Value| {
             let mut s = serde_json::json!({"mode": "heat", "action": "idle", "target": 20.5, "current_temperature": 19.5,
                 "preset": "none", "temperature_scale": "C", "can_heat": true, "has_hot_water_control": true,

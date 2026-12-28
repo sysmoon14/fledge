@@ -61,6 +61,11 @@ pub struct Cards {
     /// far as the Nest goes.
     #[serde(default)]
     thermostat_limits: Option<OwnLimits>,
+    /// How bright everything Fledge draws stays while it's night, 0.1 to 1,
+    /// warmer too (protocol 20): Home Assistant decides when, as for the
+    /// night's glance, which has its own (Glance::dim). As it is without.
+    #[serde(default)]
+    night_dim: Option<f32>,
 }
 
 /// Limits on the thermostat's own card, as Home Assistant keeps them: the
@@ -412,6 +417,11 @@ impl Cards {
     /// The PIN Settings and the Nest's own dial ask for, if one is set.
     pub fn settings_lock(&self) -> Option<&SettingsLock> {
         self.settings_lock.as_ref().filter(|lock| (1..=CODE_DIGITS_MAX).contains(&lock.length))
+    }
+
+    /// How bright everything stays while it's night; None by day.
+    pub fn night_dim(&self) -> Option<f32> {
+        self.night_dim.filter(|level| level.is_finite()).map(|level| level.clamp(0.1, 1.0))
     }
 
     /// Whether the deck ends with the Settings card: yes, as before.
@@ -1576,6 +1586,9 @@ pub struct MediaCard {
     /// Its album art, from its own topic.
     #[serde(skip)]
     pub art: Option<Arc<Art>>,
+    /// Its album art fills the display (protocol 20): it's then sent that size.
+    #[serde(default)]
+    pub full_art: bool,
     /// Where the track was (seconds) when Home Assistant last said, and when
     /// that was (Unix seconds), and how long it is.
     #[serde(default)]
@@ -1593,6 +1606,12 @@ pub struct MediaCard {
 }
 
 impl MediaCard {
+    /// Its album art to fill the display with, if it's to and there's one
+    /// that size: until that comes, a small one shows as it did.
+    pub fn cover(&self) -> Option<&Arc<Art>> {
+        self.art.as_ref().filter(|art| self.full_art && art.size >= COVER_MIN)
+    }
+
     /// Its volume ring's ends.
     pub fn volume_ends(&self) -> [u8; 2] {
         ends(self.volume_limits, [0, 100])
@@ -1638,6 +1657,8 @@ impl std::fmt::Debug for Pic {
     }
 }
 
+/// The smallest album art that fills the display.
+const COVER_MIN: u32 = 320;
 /// A camera's still fills the display.
 pub const ART_MAX: u32 = 480;
 /// The largest JPEG taken (cropped and scaled down to ART_MAX).
