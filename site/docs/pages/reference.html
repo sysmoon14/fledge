@@ -22,7 +22,12 @@
   <tr><td><code>update</code> Fledge software, <code>button</code> Check for Fledge update, <code>switch</code> Fledgeling pre-releases</td><td>See <a href="updates.html">Updates</a>.</td></tr>
   <tr><td><code>binary_sensor</code> Battery low</td><td>The thermostat's own battery is running down faster than its base charges it. While it is, the screen goes dark after 20 seconds at most, whatever its time-out, <strong>Keep screen on</strong> or a Focus block ask, so it stays on Wi-Fi.</td></tr>
   <tr><td><code>sensor</code> IP address, Backplate input voltage</td><td>Diagnostics.</td></tr>
+  <tr><td><code>sensor</code> Screen lit by, <code>button</code> Test screen</td><td>For a screen that stays black: whether Fledge or the Nest's own app lit it, with the display's own figures. Off until you enable them. See <a href="troubleshooting.html#black-screen">The screen stays black</a>.</td></tr>
 </table></div>
+
+<h3 id="boiler-device">The boiler device</h3>
+<p>On a 3rd generation Nest whose Heat Link talks to the boiler over OpenTherm, the boiler gets a device of its own, connected to the thermostat's. Only what your boiler reports appears, once it first does: flow and return temperature, water pressure, modulation, whether the burner, heating and hot water are on, faults and running hours, for example. They are readings only: Fledge doesn't change the boiler's settings.</p>
+<p>Coming from unfr0zen, each reading keeps its entity and history. unfr0zen's empty boiler device can be deleted.</p>
 
 <h3 id="cards-device">The Nest Thermostat cards device</h3>
 <p>Added by the integration.</p>

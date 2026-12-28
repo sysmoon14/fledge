@@ -29,6 +29,8 @@
 //!                                      whether its measurements are current
 //!   <prefix>/<serial>/ui/protocol      what of the home screen cards this build
 //!                                      understands (ui::PROTOCOL; retained)
+//!   <prefix>/<serial>/ui/screen        who lit the display last, and how it
+//!                                      stands (ui/mod.rs; retained)
 //!   <prefix>/<serial>/focus            the Focus card's timer (ui/focus.rs:
 //!                                      state, ends, block, today, busy, ...;
 //!                                      retained), and focus/event what just
@@ -36,7 +38,9 @@
 //!   <prefix>/<serial>/set/<command>    Home Assistant's commands; for the
 //!                                      home screen cards ui, art/<entity>,
 //!                                      screen_on (ON/OFF, retained),
-//!                                      screen_wake, alert (notifications),
+//!                                      screen_wake, test_screen (wakes it,
+//!                                      then reports on ui/screen),
+//!                                      alert (notifications),
 //!                                      alarm_result (an alarm command's answer),
 //!                                      glance_try (a glance shown for 20 s;
 //!                                      empty ends it) and focus (the Focus

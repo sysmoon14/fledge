@@ -9,6 +9,8 @@
   <tr><td><code>select</code> <strong>Wake to</strong></td><td>What the thermostat shows as it wakes. See below.</td></tr>
   <tr><td><code>switch</code> <strong>Keep screen on</strong></td><td>Keeps the thermostat's display lit, and what shows follows <strong>Across the room</strong>: the glance stays; what it wakes to stays, with no time-out (a camera's full screen still goes back to its card after a minute); nothing goes black.</td></tr>
   <tr><td><code>button</code> <strong>Wake screen</strong></td><td>Lights the display onto what it wakes to.</td></tr>
+  <tr><td><code>select</code> <strong>Across the room</strong></td><td>What someone across the room brings: Glance, What it wakes to, or Stay dark.</td></tr>
+  <tr><td><code>select</code> <strong>Close up</strong></td><td>What someone coming up to it brings: What it wakes to, Glance, or Nothing.</td></tr>
   <tr><td><code>select</code> <strong>Glance layout</strong></td><td>Clock, Temperature, Weather, Analog, Big number or Up next. See <a href="glance.html">The glance</a>.</td></tr>
   <tr><td><code>binary_sensor</code> <strong>Night glance</strong></td><td>On while the glance's night layout shows.</td></tr>
 </table></div>
@@ -35,6 +37,27 @@
           entity_id: select.nest_thermostat_cards_wake_to
         data:
           option: "{{ 'Kitchen speaker' if is_state('media_player.kitchen_speaker', 'playing') else 'Device chooser' }}"</code></pre>
+
+<h3 id="film">Keep the screen dark during a film</h3>
+<p>While the television plays, walking past doesn't light the Nest. A turn or a press still does.</p>
+<pre><code>automation:
+  - alias: Nest stays dark during a film
+    triggers:
+      - trigger: state
+        entity_id: media_player.television
+        to: [playing, paused, idle, "off"]
+    actions:
+      - action: select.select_option
+        target:
+          entity_id: select.nest_thermostat_cards_across_the_room
+        data:
+          option: "{{ 'Stay dark' if trigger.to_state.state == 'playing' else 'Glance' }}"
+      - action: select.select_option
+        target:
+          entity_id: select.nest_thermostat_cards_close_up
+        data:
+          option: "{{ 'Nothing' if trigger.to_state.state == 'playing' else 'What it wakes to' }}"</code></pre>
+<p class="muted">Change <code>Glance</code> and <code>What it wakes to</code> to what you normally have for each.</p>
 
 <h3 id="cooking">Keep the screen on while you cook</h3>
 <pre><code>automation:

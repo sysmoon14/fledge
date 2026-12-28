@@ -41,6 +41,14 @@
   <li>Only some cards missing? Another repair there names each one whose entity Home Assistant no longer has: removed, renamed or disabled. Add it again in the panel under its new name, or take its card away.</li>
 </ul>
 
+<h2 id="black-screen">The screen stays black, but the ring still clicks</h2>
+<p>If the ring clicks and turning it still changes things in Home Assistant, Fledge is running and the display isn't being lit. From v0.15.0 Fledge lights the display itself when the Nest's own app hasn't. If it still stays black:</p>
+<ol>
+  <li>On the Nest Thermostat's device page in Home Assistant, enable <strong>Screen lit by</strong> and <strong>Test screen</strong> (under the entities not shown), and wait half a minute.</li>
+  <li>Press <strong>Test screen</strong> and look at the Nest.</li>
+  <li><a href="https://github.com/sysmoon14/fledge/issues/new">Open an issue</a> saying whether anything lit up, with the attributes of <strong>Screen lit by</strong> and the Nest's software version. They hold nothing about your home.</li>
+</ol>
+
 <h2 id="no-glance">The glance never shows</h2>
 <p>The Nest only sees someone across the room while its own Farsight is on (any of its choices) in Nest's settings. See <a href="glance.html#turn-on">The glance</a>.</p>
 
