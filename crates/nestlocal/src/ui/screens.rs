@@ -239,7 +239,7 @@ fn still_part_key(screen: &Screen) -> Option<String> {
         }
         Screen::LightWarmth { light, .. } => Some(format!("warmth {}", light.id)),
         Screen::LightHue { light, .. } => Some(format!("hue {}", light.id)),
-        Screen::Volume { card, .. } => Some(format!("volume {} {}", card.name, card.state)),
+        Screen::Volume { card, .. } => Some(format!("volume {} {} {}", card.name, card.state, card.muted)),
         Screen::CoverSet { card, .. } => Some(format!("cover {} {} {} {} {}", card.id, card.name, card.icon, card.state,
                                                      card.positionable)),
         Screen::FanSet { card, on, value } => {
@@ -962,6 +962,7 @@ fn media_card(fonts: &Fonts, card: &MediaCard, volume: Option<u8>, progress: Opt
     let playing = card.state == "playing";
     let lit = volume.map(|v| paint::tick_at(v as f32 / 100.0));
     paint::ring(&mut p, |i| match lit {
+        Some(top) if i <= top && card.muted => alpha(MEDIA, 0.25),
         Some(top) if i <= top && playing => colour(MEDIA),
         Some(top) if i <= top => alpha(MEDIA, 0.45),
         _ => colour(DIM),
@@ -997,8 +998,13 @@ fn media_card(fonts: &Fonts, card: &MediaCard, volume: Option<u8>, progress: Opt
         paint::pill(&mut p, x, y, width, 8.0, colour(if playing { MEDIA } else { GREY }));
         below += 14.0;
     }
-    let under = if card.artist.is_empty() { String::new() } else { card.artist.clone() };
-    line(&mut p, fonts, below, &under, GREY);
+    let under = match (card.muted, card.artist.is_empty()) {
+        (true, true) => tr!("media.muted").to_string(),
+        (true, false) => format!("{} · {}", tr!("media.muted"), card.artist),
+        (false, true) => String::new(),
+        (false, false) => card.artist.clone(),
+    };
+    line(&mut p, fonts, below, &under, if card.muted { ACTION } else { GREY });
     p
 }
 
@@ -1745,7 +1751,10 @@ fn big_text_on(pixmap: &mut Canvas, live: Option<&mut paint::Live>, fonts: &Font
 
 fn volume_still(fonts: &Fonts, card: &MediaCard, parked: Parked) -> Canvas {
     let mut p = paint::face(BLACK);
-    label(&mut p, fonts, 150.0, &card.name, MEDIA);
+    label(&mut p, fonts, 150.0, &card.name, if card.muted { GREY } else { MEDIA });
+    if card.muted {
+        line(&mut p, fonts, 332.0, tr!("media.muted"), ACTION);
+    }
     if !parked.as_ref().is_some_and(|edge| parked_words(&mut p, fonts, edge, PARKED_WORDS, GREY)) {
         let action = if card.state == "playing" { tr!("media.hold_pause") } else { tr!("media.hold_play") };
         line(&mut p, fonts, 366.0, action, GREY);
@@ -1756,8 +1765,10 @@ fn volume_still(fonts: &Fonts, card: &MediaCard, parked: Parked) -> Canvas {
 fn volume_moving(p: &mut Canvas, mut live: Option<&mut paint::Live>, fonts: &Fonts, card: &MediaCard, value: u8,
                  sweep: Option<f32>) {
     let top = paint::tick_at(sweep.unwrap_or(along(value as f32, card.volume_ends().map(f32::from))));
-    ring_on(p, live.as_deref_mut(), |i| if i <= top { colour(MEDIA) } else { colour(DIM) }, &[top]);
-    big_number_on(p, live, fonts, value as f64, false, "", number_tint(card.volume_ring(), value as i32));
+    let lit_col = if card.muted { alpha(MEDIA, 0.28) } else { colour(MEDIA) };
+    let num_col = if card.muted { GREY } else { number_tint(card.volume_ring(), value as i32) };
+    ring_on(p, live.as_deref_mut(), |i| if i <= top { lit_col } else { colour(DIM) }, &[top]);
+    big_number_on(p, live, fonts, value as f64, false, "", num_col);
 }
 
 /// What a glance draws from: Home Assistant's glance, the cards (what's
@@ -3066,6 +3077,21 @@ mod tests {
     fn places(card: &super::ClimateCard) -> Vec<super::RoomAt> {
         let tick = |t: f64| crate::ui::paint::tick_at(((t - card.min) / (card.max - card.min)) as f32);
         super::room_places(card, card.target.map(tick), card.current.map(tick)).into_iter().map(|(at, _)| at).collect()
+    }
+
+    #[test]
+    fn volume_still_key_changes_when_muted_toggles() {
+        let unmuted: super::MediaCard = serde_json::from_str(
+            r#"{"id":"media_player.tv","name":"TV","state":"playing","volume":40,"title":"Film","artist":"","sources":[]}"#
+        ).unwrap();
+        assert!(!unmuted.muted, "muted defaults to false when omitted");
+        let muted: super::MediaCard = serde_json::from_str(
+            r#"{"id":"media_player.tv","name":"TV","state":"playing","volume":40,"muted":true,"title":"Film","artist":"","sources":[]}"#
+        ).unwrap();
+        assert!(muted.muted);
+        let a = super::still_key(&super::Screen::Volume { card: &unmuted, value: 40 });
+        let b = super::still_key(&super::Screen::Volume { card: &muted, value: 40 });
+        assert_ne!(a, b, "toggling mute invalidates the volume dial's still cache");
     }
 
     #[test]

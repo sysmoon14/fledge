@@ -1565,6 +1565,9 @@ pub struct MediaCard {
     /// Percent.
     #[serde(default)]
     pub volume: Option<u8>,
+    /// Whether the media player is muted.
+    #[serde(default)]
+    pub muted: bool,
     /// Where its ring stops (protocol 13): None, 0 to 100.
     #[serde(default)]
     pub volume_limits: Option<[u8; 2]>,
