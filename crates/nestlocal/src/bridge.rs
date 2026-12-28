@@ -23,6 +23,10 @@
 //!                                      "input"} (telemetry.rs; retained)
 //!   <prefix>/<serial>/update           this build and the latest release, with
 //!                                      -update-repo (update.rs; retained)
+//!   <prefix>/<serial>/opentherm/state  the boiler's readings, on a Heat Link's
+//!                                      OpenTherm (opentherm.rs, retained)
+//!   <prefix>/<serial>/opentherm/availability
+//!                                      whether its measurements are current
 //!   <prefix>/<serial>/ui/protocol      what of the home screen cards this build
 //!                                      understands (ui::PROTOCOL; retained)
 //!   <prefix>/<serial>/focus            the Focus card's timer (ui/focus.rs:
@@ -122,6 +126,10 @@ pub struct Bridge {
     pub sensor: OnceLock<Arc<crate::sensor::Sensor>>,
     /// Someone about lately: motion.rs's events, held (occupancy.rs).
     pub occupancy: Arc<Occupancy>,
+    /// What a boiler on the Heat Link's OpenTherm says of itself, and what of
+    /// it went out (opentherm.rs).
+    pub opentherm: Arc<crate::opentherm::Watch>,
+    boiler: Mutex<Option<crate::opentherm::Snapshot>>,
     mqtt: OnceLock<mqtt::Client>,
     /// The unit's wakes since nestlocal started (wake.rs).
     wakes: AtomicU64,
@@ -166,6 +174,8 @@ impl Bridge {
             wwn_boiler,
             sensor: OnceLock::new(),
             occupancy: Arc::new(Occupancy::default()),
+            opentherm: Default::default(),
+            boiler: Mutex::new(None),
             mqtt: OnceLock::new(),
             wakes: AtomicU64::new(0),
             announced: Mutex::new(None),
@@ -504,6 +514,12 @@ impl Bridge {
                 bridge.publish_state();
             }
         });
+        let bridge = Arc::downgrade(self);
+        self.opentherm.on_change(move || {
+            if let Some(bridge) = bridge.upgrade() {
+                bridge.boiler_changed();
+            }
+        });
         if let Some(live) = &self.live {
             let bridge = self.clone();
             live.on_change(move |alive| bridge.publish_availability(alive));
@@ -560,6 +576,7 @@ impl Bridge {
     fn connected(&self) {
         logf!("mqtt: connected");
         *self.announced.lock().unwrap() = None;
+        *self.boiler.lock().unwrap() = None;
         if let Some(c) = self.mqtt.get() {
             c.subscribe(&format!("{}/set/#", self.base));
             c.subscribe("homeassistant/status");
@@ -679,6 +696,7 @@ impl Bridge {
         self.announce(dev, sh);
         let shown = self.shown(dev, sh);
         self.publish(&format!("{}/state", self.base), true, Value::Object(shown).to_string().as_bytes());
+        self.publish_boiler();
         // While Home Assistant decides when to heat, the schedule it shows
         // is the Nest's own, kept aside (demand.rs).
         let aside = self.heat_control.aside_schedule(buckets.get("schedule"));
@@ -690,6 +708,32 @@ impl Bridge {
             let times = crate::hotwater::simple(&hw.value);
             self.publish(&format!("{}/hot_water_times", self.base), true, times.to_string().as_bytes());
         }
+    }
+
+    /// The boiler says something new: its entities, if it has any more now,
+    /// and what they show. The rest of the state stands.
+    fn boiler_changed(&self) {
+        let more = self.boiler.lock().unwrap().as_ref().is_none_or(|last| last.seen != self.opentherm.snapshot().seen);
+        if more {
+            self.publish_state();
+        } else {
+            self.publish_boiler();
+        }
+    }
+
+    /// The boiler's readings and whether they're current, on topics of their
+    /// own: only once one has reported, so a home without says nothing.
+    fn publish_boiler(&self) {
+        let snapshot = self.opentherm.snapshot();
+        let mut last = self.boiler.lock().unwrap();
+        if !snapshot.reported || last.as_ref() == Some(&snapshot) {
+            return;
+        }
+        let state = Value::Object(snapshot.values.clone()).to_string();
+        self.publish(&format!("{}/opentherm/state", self.base), true, state.as_bytes());
+        let current = if snapshot.online { "online" } else { "offline" };
+        self.publish(&format!("{}/opentherm/availability", self.base), true, current.as_bytes());
+        *last = Some(snapshot);
     }
 
     /// The hot water schedule's bucket, once nlclient has synced it.
@@ -1234,6 +1278,7 @@ impl Bridge {
             "json_attributes_template" => "{{ {'rooms': value_json.heat_control_rooms, 'lease_until': value_json.heat_control_lease_until} | tojson }}",
             "icon" => "mdi:radiator",
         });
+        self.announce_boiler(&id, &device, &mut add);
         // Off, the Nest is a panel on the wall: its heating off, and none of
         // what controls it announced (role.rs).
         add("switch", "act_as_thermostat", "Act as a thermostat", fields!{
@@ -1273,6 +1318,66 @@ impl Bridge {
         }
         if n > 0 {
             logf!("mqtt: announced {n} entities");
+        }
+    }
+}
+
+impl Bridge {
+    /// The boiler, a device of its own reached through the thermostat, once
+    /// it has reported over OpenTherm: a sensor for each thing it gives, with
+    /// unfr0zen's keys. Its identifier doesn't start as a thermostat's does,
+    /// which is how the Fledge integration finds those.
+    fn announce_boiler(&self, id: &str, thermostat: &Fields, add: &mut dyn FnMut(&str, &str, &str, Fields)) {
+        use crate::opentherm::Kind;
+        let snapshot = self.opentherm.snapshot();
+        if !snapshot.capable {
+            return;
+        }
+        let boiler = Value::Object(fields!{
+            "identifiers" => vec![format!("boiler_{id}")],
+            "name" => format!("{} boiler", thermostat["name"].as_str().unwrap_or("Nest Thermostat")),
+            "model" => "Boiler on the Heat Link (OpenTherm)",
+            "via_device" => id,
+        });
+        let state = format!("{}/opentherm/state", self.base);
+        for metric in crate::opentherm::METRICS.iter().filter(|m| snapshot.seen.contains(m.key)) {
+            let binary = matches!(metric.kind, Kind::Flag | Kind::Boolean);
+            let value = format!("value_json.{}", metric.key);
+            let mut extra = fields!{
+                "device" => boiler.clone(),
+                "state_topic" => state.clone(),
+                "value_template" => if binary {
+                    format!("{{{{ 'None' if {value} is none else 'ON' if {value} else 'OFF' }}}}")
+                } else {
+                    format!("{{{{ {value} }}}}")
+                },
+            };
+            if let Some(category) = metric.category {
+                extra.insert("entity_category".into(), category.into());
+            }
+            if metric.capability() {
+                extra.insert("enabled_by_default".into(), false.into());
+            }
+            if metric.live() {
+                // A measurement goes stale; a counter or a limit stands.
+                extra.insert("availability_topic".into(), Value::Null);
+                extra.insert("availability".into(), serde_json::json!([
+                    {"topic": format!("{}/availability", self.base)},
+                    {"topic": format!("{}/opentherm/availability", self.base)},
+                ]));
+                extra.insert("availability_mode".into(), "all".into());
+            }
+            for (field, given) in [("unit_of_measurement", metric.unit), ("device_class", metric.class)] {
+                if !given.is_empty() {
+                    extra.insert(field.into(), given.into());
+                }
+            }
+            if metric.kind == Kind::Counter {
+                extra.insert("state_class".into(), "total_increasing".into());
+            } else if metric.measurement() {
+                extra.insert("state_class".into(), "measurement".into());
+            }
+            add(if binary { "binary_sensor" } else { "sensor" }, &format!("opentherm_{}", metric.key), metric.name, extra);
         }
     }
 }
@@ -1609,6 +1714,56 @@ pub mod tests {
         }
         let off = state(&Fields::new(), &obj(json!({"target_temperature_type": "off", "hvac_heater_state": true})));
         assert_eq!(off["action"], json!("off"));
+    }
+
+    #[test]
+    fn a_boiler_is_a_device_of_its_own_once_it_reports() {
+        use crate::eventlog::Reader;
+        let b = test_bridge();
+        let (dev, sh) = (Fields::new(), Fields::new());
+        let configs = |b: &Bridge| {
+            b.announce(&dev, &sh);
+            b.announced.lock().unwrap().clone().unwrap()
+        };
+        assert!(!configs(&b).keys().any(|t| t.contains("/opentherm_")), "no boiler: nothing of one");
+        let now = chrono::Utc::now();
+        let logged = now.format("%Y-%m-%dT%H:%M:%S");
+        for line in [
+            r#"%RemoteModulatingBoilerInfo {"fields":[{"name":"OpenThermCapable","type":"boolean"},{"name":"ModulationCapable","type":"integer"}]}"#.to_string(),
+            "RemoteModulatingBoilerInfo true 1".to_string(),
+            r#"%RemoteModulatingBoilerDiag {"fields":[{"name":"Timestamp","type":"integer"},{"name":"SourceOn","type":["integer","null"]},{"name":"CentralHeatingWaterPressure","type":["decimal","null"]},{"name":"BoilerSupplyWaterOutTemp","type":["decimal","null"]}]}"#.to_string(),
+            format!("RemoteModulatingBoilerDiag {} 1 null 55.5", now.timestamp()),
+            r#"%RemoteModulatingBoilerCounters {"fields":[{"name":"BurnerOperationHours","type":"integer"}]}"#.to_string(),
+            "RemoteModulatingBoilerCounters 512".to_string(),
+        ] {
+            b.opentherm.line(&format!("{logged} {line}\n"));
+        }
+        b.opentherm.tick(now.timestamp());
+        let snapshot = b.opentherm.snapshot();
+        assert!(snapshot.online && snapshot.capable);
+        assert_eq!(snapshot.values["flow_temperature"], json!(55.5));
+        let configs = configs(&b);
+        let config = |topic: &str| serde_json::from_str::<Value>(&configs[&format!("homeassistant/{topic}/config")]).unwrap();
+        assert!(!configs.keys().any(|t| t.contains("opentherm_pressure")), "never given: no entity");
+        let flame = config("binary_sensor/nestlocal_s/opentherm_flame");
+        assert_eq!(flame["unique_id"], "nestlocal_s_opentherm_flame", "as unfr0zen has it");
+        assert_eq!(flame["device"]["via_device"], "nestlocal_s");
+        assert!(!flame["device"]["identifiers"][0].as_str().unwrap().starts_with("nestlocal_"), "not taken for a thermostat");
+        assert_eq!(flame["state_topic"], "nestlocal/S/opentherm/state");
+        assert_eq!(flame["availability_mode"], "all");
+        assert!(flame.get("availability_topic").is_none());
+        assert_eq!(config("binary_sensor/nestlocal_s/opentherm_modulation_capable")["enabled_by_default"], false);
+        let hours = config("sensor/nestlocal_s/opentherm_burner_hours");
+        assert_eq!((&hours["state_class"], &hours["availability_topic"]),
+                   (&json!("total_increasing"), &json!("nestlocal/S/availability")), "a counter stands while stale");
+        assert!(configs.iter().filter(|(t, _)| t.contains("/opentherm_")).all(|(_, c)| !c.contains("command_topic")), "read only");
+
+        let later = now + chrono::Duration::seconds(5);
+        b.opentherm.line(&format!("{} RemoteModulatingBoilerInfo false 0\n", later.format("%Y-%m-%dT%H:%M:%S")));
+        b.opentherm.tick(later.timestamp());
+        assert!(!b.opentherm.snapshot().online, "the Heat Link away: its measurements aren't current");
+        b.announce(&dev, &sh);
+        assert_eq!(b.announced.lock().unwrap().clone().unwrap(), configs, "its entities stay");
     }
 
     #[test]

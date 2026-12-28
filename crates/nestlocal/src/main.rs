@@ -17,6 +17,7 @@ mod durable;
 mod entropy;
 mod flags;
 mod health;
+mod eventlog;
 mod heatlink;
 mod hotwater;
 mod json;
@@ -32,6 +33,7 @@ mod network;
 mod nlsettings;
 mod occupancy;
 mod offset;
+mod opentherm;
 mod role;
 mod schedule;
 mod sensor;
@@ -296,6 +298,11 @@ async fn run(config: flags::Config) {
         }
         bridge.run(&broker, &config.mqtt_user, &password, tls);
         motion::start(bridge.clone());
+        // A boiler on OpenTherm is the gen 3's Heat Link's to hear from.
+        if !wwn_boiler && device::current().generation == 3 {
+            bridge.opentherm.settings(config.settings.clone().into());
+            eventlog::watch(bridge.opentherm.clone(), occupancy::EVENT_LOG.into());
+        }
         broker_port = Some(broker.port);
     }
     if config.zigbee {
