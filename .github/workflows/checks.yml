@@ -40,7 +40,9 @@ jobs:
             rustup component add clippy > /dev/null 2>&1 || true
             cargo clippy -p nestlocal --locked --all-targets -- -D warnings
             clang -std=c11 -Wall -Wextra -Werror platform/common/nlclient/tests/custom_flow_test.c -o /tmp/custom-flow-test
-            /tmp/custom-flow-test'
+            /tmp/custom-flow-test
+            clang -std=c11 -Wall -Wextra -Werror platform/common/nlclient/tests/opentherm_worker_test.c -o /tmp/opentherm-worker-test
+            /tmp/opentherm-worker-test'
 
       - name: Leave the cache readable
         if: always()

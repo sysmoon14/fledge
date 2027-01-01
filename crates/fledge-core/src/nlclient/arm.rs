@@ -221,6 +221,11 @@ impl<'a, 'b> Arm<'a, 'b> {
         }
         Ok(code)
     }
+    /// The function whose unwind entry covers the instruction at `address`.
+    pub fn enclosing(&self, address: u32) -> Option<u32> {
+        let end = self.starts.partition_point(|&a| a <= address);
+        self.starts.get(end.checked_sub(1)?).copied().filter(|&a| self.elf.text(a))
+    }
     pub fn calls(&self, address: u32) -> Result<Vec<u32>> {
         Ok(self
             .code(address, None)?
