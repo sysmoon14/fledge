@@ -1,4 +1,4 @@
-//! The boiler, read only: what a boiler on the Heat Link's OpenTherm says of
+//! The boiler: what a boiler on the Heat Link's OpenTherm says of
 //! itself (flow and return temperature, water pressure, modulation, faults,
 //! burner starts and hours), as nlclient writes it to its event log:
 //!
@@ -6,10 +6,12 @@
 //!   2026-11-30T00:53:20 RemoteModulatingBoilerDiag 1796000000 1 55.5 ...
 //!
 //! A `%Event` line declares the columns of the records after it, so nothing
-//! is read by position alone. Nothing here sets anything: Fledge only shows
-//! what the boiler reports. From unfr0zen (#167), by will-tm, whose entities'
-//! keys these keep; its controls (the hot water target, the live supply
-//! limit, True Radiant) are left out.
+//! is read by position alone. The one thing set is the most the Nest may ask
+//! the boiler's flow to be (live.rs). From unfr0zen (#167), by will-tm, whose
+//! entities' keys these keep; its other controls (the hot water target, True
+//! Radiant) are left out.
+
+mod live;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -309,6 +311,23 @@ pub struct Snapshot {
     pub online: bool,
     pub values: Fields,
     pub seen: BTreeSet<&'static str>,
+    /// The range the supply limit may be set within, once it could be.
+    pub supply_range: Option<(u32, u32)>,
+}
+
+impl Snapshot {
+    /// What a write may set: live.rs's range, as far as the boiler allows it.
+    fn supply_limits(&self) -> Option<(u32, u32)> {
+        let bound = |key: &str| self.values.get(key).and_then(Value::as_f64);
+        let low = bound("heating_min_setpoint").map_or(live::LOWEST, |v| (v.ceil() as u32).max(live::LOWEST));
+        let high = bound("heating_max_setpoint").map_or(live::HIGHEST, |v| (v.floor() as u32).min(live::HIGHEST));
+        (low < high).then_some((low, high))
+    }
+}
+
+/// Whole degrees.
+fn whole(value: f64) -> Option<u32> {
+    (value.fract() == 0.0 && (0.0..=100.0).contains(&value)).then_some(value as u32)
 }
 
 impl Samples {
@@ -404,7 +423,18 @@ impl Samples {
                 }
             }
         }
-        Snapshot { reported, capable: self.capable, online, values, seen: self.seen.clone() }
+        Snapshot { reported, capable: self.capable, online, values, seen: self.seen.clone(), supply_range: None }
+    }
+}
+
+#[cfg(test)]
+impl Watch {
+    /// Shows `limit`, settable within `range`, as with nlclient's worker there.
+    pub fn show_limit(&self, limit: Option<u32>, range: (u32, u32)) {
+        let mut shown = self.shown.lock().unwrap();
+        shown.supply_range = Some(range);
+        shown.values.insert("live_supply_limit".into(), limit.map_or(Value::Null, Value::from));
+        shown.values.insert("supply_write_status".into(), "idle".into());
     }
 }
 
@@ -419,12 +449,15 @@ pub struct Watch {
     /// Whether the log said something since the settings were last read.
     news: AtomicBool,
     limit: Mutex<Option<Value>>,
+    /// Setting the limit, where nlclient can be asked to.
+    live: OnceLock<Mutex<live::Live>>,
     watcher: OnceLock<Watcher>,
 }
 
 impl Watch {
     pub fn settings(&self, path: PathBuf) {
         let _ = self.settings.set(path);
+        let _ = self.live.set(Mutex::new(live::Live::new()));
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -442,6 +475,48 @@ impl Watch {
         let data = std::fs::read(self.settings.get()?).ok()?;
         let fixed = std::str::from_utf8(crate::nlsettings::value(&data, "supplytemp")?).ok()?.parse::<u32>().ok()?;
         (1..=100 << 16).contains(&fixed).then(|| num(f64::from(fixed) / 65536.0))
+    }
+}
+
+impl Watch {
+    /// When the setting last changed by its own event, and to what.
+    fn limit_event(&self) -> Option<(u32, u32)> {
+        let samples = self.samples.lock().unwrap();
+        let last = samples.records.get(LIMIT)?;
+        Some((last.at.try_into().ok()?, whole(last.values.get("max_supply_temperature")?.as_f64()?)?))
+    }
+
+    /// Asks nlclient to set the supply limit, in whole °C. What came of it
+    /// shows in the state, once it answers.
+    pub fn set_supply_limit(&self, arg: &str) -> Result<(), String> {
+        let target = arg.parse::<f64>().ok().and_then(whole).ok_or("expected whole degrees")?;
+        let snapshot = self.snapshot();
+        let range = snapshot.supply_limits().filter(|_| snapshot.online).ok_or("no boiler on OpenTherm now")?;
+        let now = chrono::Utc::now().timestamp().try_into().map_err(|_| "invalid clock")?;
+        let mut live = self.live.get().ok_or("not on this unit")?.lock().unwrap();
+        live.submit(self.limit_event(), range, target, now)
+    }
+
+    /// Whether a change of the limit waits for nlclient's answer, which the
+    /// unit stays awake for: at most until the request expires.
+    pub fn writing(&self) -> bool {
+        self.live.get().is_some_and(|live| live.lock().unwrap().waiting())
+    }
+
+    /// Takes nlclient's answer, and shows the limit as it stands.
+    fn show_supply_limit(&self, next: &mut Snapshot, now: i64) {
+        let (Some(live), Ok(now)) = (self.live.get(), now.try_into()) else { return };
+        let mut live = live.lock().unwrap();
+        live.poll(now);
+        let range = next.supply_limits().filter(|_| next.online);
+        let current = range.and_then(|range| live.setting(self.limit_event(), range, now));
+        // Its entities stay while the boiler or the worker is away.
+        next.supply_range = range.filter(|_| current.is_some()).or(self.shown.lock().unwrap().supply_range);
+        next.values.insert("live_supply_limit".into(), current.map_or(Value::Null, Value::from));
+        next.values.insert("supply_write_status".into(), live.status.name().into());
+        if let Some(current) = current {
+            next.values.insert("max_supply_temperature".into(), current.into());
+        }
     }
 }
 
@@ -466,6 +541,7 @@ impl Reader for Watch {
             next.seen.insert("max_supply_temperature");
         }
         drop(limit);
+        self.show_supply_limit(&mut next, now);
         let changed = std::mem::replace(&mut *self.shown.lock().unwrap(), next.clone()) != next;
         if changed {
             if let Some(told) = self.watcher.get() {
@@ -603,6 +679,23 @@ mod tests {
         assert!(view.values["flame"].is_null());
         s.line(&format!("2026-11-30T00:53:22 {DIAG} {} 0", T + 2), T + 2);
         assert!(s.snapshot(T + 2).online);
+    }
+
+    #[test]
+    fn the_supply_limits_range_is_the_boilers_within_ours() {
+        let mut s = Snapshot::default();
+        let mut range = |low: Value, high: Value| {
+            s.values.insert("heating_min_setpoint".into(), low);
+            s.values.insert("heating_max_setpoint".into(), high);
+            s.supply_limits()
+        };
+        assert_eq!(range(Value::Null, Value::Null), Some((30, 90)), "the boiler gives none");
+        assert_eq!(range(json!(40.2), json!(80.8)), Some((41, 80)));
+        assert_eq!(range(json!(0), json!(127)), Some((30, 90)));
+        assert_eq!(range(json!(-5), json!(70)), Some((30, 70)));
+        assert_eq!(range(json!(60), json!(50)), None);
+        assert_eq!(range(json!(20), json!(0)), None);
+        assert_eq!((whole(60.0), whole(60.5), whole(-1.0), whole(f64::NAN)), (Some(60), None, None, None));
     }
 
     #[test]

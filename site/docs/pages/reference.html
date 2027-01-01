@@ -26,7 +26,8 @@
 </table></div>
 
 <h3 id="boiler-device">The boiler device</h3>
-<p>On a 3rd generation Nest whose Heat Link talks to the boiler over OpenTherm, the boiler gets a device of its own, connected to the thermostat's. Only what your boiler reports appears, once it first does: flow and return temperature, water pressure, modulation, whether the burner, heating and hot water are on, faults and running hours, for example. They are readings only: Fledge doesn't change the boiler's settings.</p>
+<p>On a 3rd generation Nest whose Heat Link talks to the boiler over OpenTherm, the boiler gets a device of its own, connected to the thermostat's. Only what your boiler reports appears, once it first does: flow and return temperature, water pressure, modulation, whether the burner, heating and hot water are on, faults and running hours, for example.</p>
+<p><strong>Maximum supply temperature</strong> is the one thing to set: the most the Nest may ask the boiler's water to be, in whole degrees, within 30&ndash;90 &deg;C and what the boiler allows. It appears when the Nest's firmware and boiler support it. It's the Nest's own setting, so the last value stands when Home Assistant or the broker is away: an automation that lowers it has to raise it again. <strong>Supply limit write status</strong> says what came of the last change; after <code>unknown</code> or <code>blocked</code>, restart the Nest before changing it again. Stay below what your heating can take, underfloor heating above all.</p>
 <p>Coming from unfr0zen, each reading keeps its entity and history. unfr0zen's empty boiler device can be deleted.</p>
 
 <h3 id="cards-device">The Nest Thermostat cards device</h3>

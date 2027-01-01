@@ -46,8 +46,9 @@ const PING_ANSWER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 
 pub trait Handler: Send + Sync + 'static {
     /// Connected (again): subscribe and publish the state.
     fn connected(&self);
-    /// A message on a subscribed topic.
-    fn message(&self, topic: &str, payload: &[u8]);
+    /// A message on a subscribed topic; `retained` when it is the broker's
+    /// stored copy, sent on subscribing rather than published now.
+    fn message(&self, topic: &str, payload: &[u8], retained: bool);
 }
 
 /// A broker URL: tcp:// or mqtt:// in the clear, ssl://, tls:// or
@@ -358,7 +359,7 @@ impl Connection {
                                 wr.write_all(&[0x40, 2, (id >> 8) as u8, id as u8]).await?;
                                 self.sent.store(unix_now(), Ordering::Relaxed);
                             }
-                            handler.message(&topic, &payload);
+                            handler.message(&topic, &payload, header & 1 != 0);
                         } else if header >> 4 == SUBACK {
                             // A refused filter is logged and the session kept:
                             // ending it would only redial into the same refusal.
@@ -672,7 +673,7 @@ pub mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(handler.messages.lock().unwrap().first().map(|(topic, _)| topic.clone()),
+        assert_eq!(handler.messages.lock().unwrap().first().map(|(topic, ..)| topic.clone()),
                    Some("nestlocal/S/state".into()), "a refused subscription stopped the session delivering");
         assert!(client.is_connected() && !session.is_finished(), "a refused subscription ended the session");
     }
@@ -680,15 +681,15 @@ pub mod tests {
     #[derive(Default)]
     struct Recorder {
         connected: AtomicBool,
-        messages: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+        messages: std::sync::Mutex<Vec<(String, Vec<u8>, bool)>>,
     }
 
     impl Handler for Recorder {
         fn connected(&self) {
             self.connected.store(true, Ordering::Relaxed);
         }
-        fn message(&self, topic: &str, payload: &[u8]) {
-            self.messages.lock().unwrap().push((topic.into(), payload.to_vec()));
+        fn message(&self, topic: &str, payload: &[u8], retained: bool) {
+            self.messages.lock().unwrap().push((topic.into(), payload.to_vec(), retained));
         }
     }
 
@@ -733,7 +734,7 @@ pub mod tests {
         assert_eq!(parse_publish(header, &body).unwrap(), ("nestlocal/S/availability".into(), b"online".to_vec(), Some(1)));
         assert_eq!(header, 0x33);
         assert_eq!(*handler.messages.lock().unwrap(), vec![
-            ("nestlocal/S/set/mode".to_string(), b"heat".to_vec()), ("a".to_string(), b"1".to_vec()), ("b".to_string(), vec![]),
+            ("nestlocal/S/set/mode".to_string(), b"heat".to_vec(), false), ("a".to_string(), b"1".to_vec(), false), ("b".to_string(), vec![], true),
         ]);
 
         drop(broker);

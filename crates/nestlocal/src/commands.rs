@@ -221,6 +221,14 @@ impl Bridge {
             }
             return;
         }
+        if name == "opentherm_live_supply_limit" {
+            let arg = String::from_utf8_lossy(payload);
+            match self.opentherm.set_supply_limit(arg.trim()) {
+                Ok(()) => logf!("mqtt: {name}: {}", arg.trim()),
+                Err(e) => logf!("mqtt: {name} {:?}: {e}", arg.trim()),
+            }
+            return;
+        }
         if name == "screen_wake" {
             self.ui.wake();
             return;
