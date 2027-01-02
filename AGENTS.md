@@ -48,6 +48,8 @@ Rust tests use `#[test]` and integration tests under `crates/fledge-core/tests/`
 ```sh
 clang -std=c11 -Wall -Wextra -Werror platform/common/nlclient/tests/custom_flow_test.c -o /tmp/custom-flow-test
 /tmp/custom-flow-test
+clang -std=c11 -Wall -Wextra -Werror platform/common/nlclient/tests/opentherm_worker_test.c -o /tmp/opentherm-worker-test
+/tmp/opentherm-worker-test
 python3 -m pytest platform/common/radio/tests
 cargo clippy --workspace --locked --all-targets -- -D warnings
 ```

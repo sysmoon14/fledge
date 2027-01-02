@@ -60,6 +60,8 @@ pub fn build(source: &[u8], object: &[u8]) -> Result<Built> {
     // Without nlclient's display report found, custom_ui_change is never
     // called: nothing is routed through it.
     externals.insert("native_ui_change".into(), discovery.ui_change.as_ref().map_or(0, |ui| ui.reporter));
+    // Without the boiler's supply limit found, its worker never runs.
+    externals.extend(discovery::opentherm_externals(discovery.opentherm.as_ref()));
     // Without the screen hand-over, its natives are never called and its
     // thread never starts (layout_HANDOVER 0). With it, one of the two
     // presents is found, custom_swap (EGL) or custom_present (the gen 2's

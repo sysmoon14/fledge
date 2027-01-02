@@ -50,6 +50,10 @@ fn externals(golden: &Value) -> BTreeMap<String, u32> {
     // As the builder links it: nlclient's display report, where it was found.
     let reporter = golden["discovery"]["ui_change"]["reporter"].as_u64().unwrap_or(0) as u32;
     externals.insert("native_ui_change".into(), reporter);
+    // And the boiler's supply limit, where it was found.
+    let found: Option<nlclient::discovery::OpenTherm> =
+        serde_json::from_value(golden["discovery"]["opentherm"].clone()).unwrap();
+    externals.extend(nlclient::discovery::opentherm_externals(found.as_ref()));
     let layout: BTreeMap<String, u32> = serde_json::from_value(golden["discovery"]["layout"].clone()).unwrap();
     externals.extend(layout.into_iter().map(|(k, v)| (format!("layout_{k}"), v)));
     // As the builder links it: the hand-over's natives, 0 where it has none.
@@ -413,6 +417,7 @@ fn unsupported_relocations_and_branch_veneers_are_refused() {
         serde_json::from_value(golden["discovery"]["layout"].clone()).unwrap();
     externals.extend(layout.into_iter().map(|(k, v)| (format!("layout_{k}"), v)));
     externals.entry("layout_HANDOVER".into()).or_insert(1);
+    externals.extend(nlclient::discovery::opentherm_externals(None));
     let mut changed = object.clone();
     let reloc = sections(&object)
         .into_iter()

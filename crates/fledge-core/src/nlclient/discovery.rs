@@ -249,6 +249,167 @@ fn ui_change(elf: &Elf, arm: &Arm, imports: &BTreeMap<String, u32>) -> Result<Ui
     require(!calls.is_empty(), "no calls of the UiDisplayChange report")?;
     Ok(UiChange { reporter, calls })
 }
+/// The Heat Link's OpenTherm boiler supply limit, which the screen's worker
+/// reads and writes (opentherm_worker.h). nlclient's globals keep the heat
+/// link's heating (the heatlinkheat setting, 1 for OpenTherm) and the limit
+/// (supplytemp, 16.16 fixed point) in fields of their own, each with a setter
+/// taking the new value. From unfr0zen (#167), by will-tm.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OpenTherm {
+    /// The limit's setter.
+    pub supply_set: u32,
+    /// The heating's field and the limit's.
+    pub heat_offset: u32,
+    pub supply_offset: u32,
+}
+/// What the worker links against; all 0 in a build without.
+pub fn opentherm_externals(found: Option<&OpenTherm>) -> [(String, u32); 4] {
+    let (set, heat, supply) = found.map_or((0, 0, 0), |o| (o.supply_set, o.heat_offset, o.supply_offset));
+    [
+        ("native_ot_supply_set", set),
+        ("layout_OT_SUPPLY", found.is_some() as u32),
+        ("layout_OT_HEAT_OFFSET", heat),
+        ("layout_OT_SUPPLY_OFFSET", supply),
+    ]
+    .map(|(key, value)| (key.to_owned(), value))
+}
+fn opentherm(elf: &Elf, arm: &Arm, imports: &BTreeMap<String, u32>) -> Result<OpenTherm> {
+    let (_, heat_offset) = settings_setter(elf, arm, imports, "heatlinkheat", "_ZN10nlSettings8SetValueEPKcS1_")?;
+    let (supply_set, supply_offset) = settings_setter(elf, arm, imports, "supplytemp", "_ZN10nlSettings8SetValueEPKci")?;
+    // The unwind table can merge neighbours into one entry, which would find
+    // the first setter twice.
+    require(heat_offset != supply_offset, "one field for the heating and its supply limit")?;
+    Ok(OpenTherm { supply_set, heat_offset, supply_offset })
+}
+/// The globals' setter of the setting `key`, and its field: the function
+/// that loads the key into r1 for nlSettings's `set_value`, after comparing
+/// its argument with the field and storing it there.
+fn settings_setter(elf: &Elf, arm: &Arm, imports: &BTreeMap<String, u32>, key: &str, set_value: &str) -> Result<(u32, u32)> {
+    let set_value = *imports
+        .get(set_value)
+        .ok_or_else(|| crate::Error::Device(format!("missing import {set_value}")))?;
+    let needle = [b"\0", key.as_bytes(), b"\0"].concat();
+    let mut names = Vec::new();
+    for s in elf.sections.iter().filter(|s| s.address != 0 && s.kind == 1 && s.flags & 4 == 0) {
+        let data = bytes(elf.data, s.offset, s.size)?;
+        for (at, _) in data.windows(needle.len()).enumerate().filter(|(_, w)| *w == needle) {
+            names.push(s.address + at as u32 + 1);
+        }
+    }
+    let name = unique(names, &format!("{key} setting name"))?;
+    let text = elf.section(".text")?;
+    let code = elf.contents(text);
+    let at = |pc: u32| word(code, pc.checked_sub(text.address)? as usize).ok();
+    let calls = |pc: u32| {
+        at(pc).is_some_and(|w| {
+            let delta = (((w & 0xff_ffff) << 8) as i32) >> 6;
+            w >> 24 == 0xeb && pc.wrapping_add(8).wrapping_add(delta as u32) == set_value
+        })
+    };
+    let mut setters = BTreeSet::new();
+    for pc in references(elf, text.address, code, name)? {
+        let register = at(pc).map(|w| (w >> 12) & 0xf);
+        if register != Some(1) || !(1..4).any(|n| calls(pc + 4 * n)) {
+            continue;
+        }
+        let Some(setter) = arm.enclosing(pc) else { continue };
+        if let Some(field) = arm.code(setter, None).ok().and_then(|code| setter_field(&code)) {
+            setters.insert((setter, field));
+        }
+    }
+    unique(setters, &format!("{key} setters"))
+}
+/// The instructions of `code`, loaded at `base`, that complete `target`'s
+/// address in a register: a literal load (plus pc on a position-independent
+/// build), or a movw/movt pair.
+fn references(elf: &Elf, base: u32, code: &[u8], target: u32) -> Result<Vec<u32>> {
+    let words: Vec<u32> = code.as_chunks().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+    let mut found = Vec::new();
+    for (i, &w) in words.iter().enumerate() {
+        let address = |n: usize| base + 4 * n as u32;
+        let register = (w >> 12) & 0xf;
+        let window = |n: usize| i + 1..(i + n).min(words.len());
+        if w & 0xff7f_0000 == 0xe51f_0000 {
+            let pc = address(i) + 8;
+            let pool = if w & (1 << 23) != 0 { pc.wrapping_add(w & 0xfff) } else { pc.wrapping_sub(w & 0xfff) };
+            let Ok(value) = elf.read(pool) else { continue };
+            if value == target {
+                found.push(address(i));
+            } else if let Some(j) = window(40).find(|&j| {
+                words[j] & 0xffff_0ff0 == 0xe08f_0000
+                    && words[j] & 0xf == register
+                    && value.wrapping_add(address(j) + 8) == target
+            }) {
+                found.push(address(j));
+            }
+        } else if w & 0xfff0_0000 == 0xe300_0000 {
+            let half = |w: u32| ((w >> 4) & 0xf000) | (w & 0xfff);
+            if let Some(j) = window(6).find(|&j| {
+                words[j] & 0xfff0_f000 == 0xe340_0000 | register << 12 && half(words[j]) << 16 | half(w) == target
+            }) {
+                found.push(address(j));
+            }
+        }
+    }
+    Ok(found)
+}
+/// The field of r0 a setter compares its argument (r1) with and then stores
+/// it in, before its first call: `ldr rX, [rB, #d]`, `cmp rX, r1` and a
+/// store of r1, or a copy of it, at `[rB, #d]`, with rB r0 or r0 plus a
+/// constant. Read in order, through the return taken when they are equal.
+fn setter_field(code: &[Ins]) -> Option<u32> {
+    let mut bases = BTreeMap::from([("r0".to_owned(), 0u32)]);
+    let mut argument = BTreeSet::from(["r1".to_owned()]);
+    let mut loaded = BTreeMap::new();
+    let mut compared = None;
+    for ins in code.iter().take_while(|i| i.name != "bl") {
+        let op = &ins.ops;
+        let field = |mem: &Op| match mem.mem() {
+            Some((base, disp, false)) => bases.get(base)?.checked_add_signed(disp),
+            _ => None,
+        };
+        match ins.name.as_str() {
+            "str" if op.len() == 2 && op[0].reg().is_some_and(|r| argument.contains(r)) => {
+                if compared.is_some() && field(&op[1]) == compared {
+                    return compared;
+                }
+            }
+            "cmp" if op.len() == 2 && op[1].reg() == Some("r1") => {
+                compared = op[0].reg().and_then(|r| loaded.get(r)).copied();
+            }
+            _ => {}
+        }
+        let defined = match ins.name.as_str() {
+            "add" if op.len() == 3 && op[1].reg() == Some("r0") => op[2].imm().map(|k| (true, k)),
+            "ldr" if op.len() == 2 => field(&op[1]).map(|f| (false, f)),
+            _ => None,
+        };
+        let copied = ins.name == "mov" && op.len() == 2 && op[1].reg().is_some_and(|r| argument.contains(r));
+        // An early return: the code after it runs from the branch before it.
+        if ins.writes.iter().any(|r| r == "pc") {
+            continue;
+        }
+        for register in &ins.writes {
+            bases.remove(register);
+            argument.remove(register);
+            loaded.remove(register);
+        }
+        let Some(target) = op.first().and_then(Op::reg).map(str::to_owned) else { continue };
+        match defined {
+            Some((true, k)) => {
+                bases.insert(target, k);
+            }
+            Some((false, f)) => {
+                loaded.insert(target, f);
+            }
+            None if copied => {
+                argument.insert(target);
+            }
+            None => {}
+        }
+    }
+    None
+}
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct Discovery {
     pub factory: u32,
@@ -271,6 +432,9 @@ pub struct Discovery {
     /// is patched without (nestlocal then reads the screen's pixels).
     #[serde(default)]
     pub ui_change: Option<UiChange>,
+    /// The boiler's supply limit, for Home Assistant: optional too.
+    #[serde(default)]
+    pub opentherm: Option<OpenTherm>,
 }
 pub(super) fn require(ok: bool, message: impl Into<String>) -> Result<()> {
     if ok {
@@ -786,6 +950,7 @@ pub fn survey(data: &[u8]) -> Result<(Discovery, Option<String>)> {
         }
     }
     let ui_change = ui_change(&elf, &arm, &imports).ok();
+    let opentherm = opentherm(&elf, &arm, &imports).ok();
     require(
         layout["LAYER_VTABLE_SIZE"].max(layout["SCREEN_VTABLE_SIZE"]) <= 0x400,
         "vtable larger than the payload holds",
@@ -850,6 +1015,7 @@ pub fn survey(data: &[u8]) -> Result<(Discovery, Option<String>)> {
         stock_sha256: sha256_hex(data),
         validation,
         ui_change,
+        opentherm,
     };
     Ok((found, objection))
 }
@@ -1244,3 +1410,42 @@ fn timer(elf: &Elf, arm: &Arm, imports: &BTreeMap<String, u32>) -> Result<u32> {
     Ok(unique(offsets, "nlGlobals timer field")?.0)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ins(name: &str, ops: Vec<Op>, writes: &[&str]) -> Ins {
+        let writes = writes.iter().map(|w| (*w).to_owned()).collect();
+        Ins { address: 0, word: 0, name: name.into(), text: String::new(), ops, writes }
+    }
+    fn reg(name: &str) -> Op {
+        Op::Reg(name.into())
+    }
+    fn mem(base: &str, disp: i32) -> Op {
+        Op::Mem { base: base.into(), disp, indexed: false }
+    }
+
+    #[test]
+    fn a_setters_field_is_the_one_it_compares_and_stores() {
+        let add = ins("add", vec![reg("r3"), reg("r0"), Op::Imm(0x1000)], &["r3"]);
+        let load = ins("ldr", vec![reg("r2"), mem("r3", 0x654)], &["r2"]);
+        let compare = ins("cmp", vec![reg("r2"), reg("r1")], &[]);
+        let done = ins("popeq", vec![], &["r4", "pc"]);
+        let copy = ins("mov", vec![reg("r5"), reg("r1")], &["r5"]);
+        let store = |from: &str, disp| ins("str", vec![reg(from), mem("r3", disp)], &[]);
+        let call = ins("bl", vec![Op::Imm(0)], &["lr"]);
+        let setter = |tail: &[Ins]| {
+            let mut code = vec![add.clone(), load.clone(), compare.clone(), done.clone()];
+            code.extend_from_slice(tail);
+            setter_field(&code)
+        };
+        assert_eq!(setter(&[store("r1", 0x654)]), Some(0x1654));
+        let clobbered = ins("mov", vec![reg("r1"), reg("r0")], &["r1"]);
+        assert_eq!(setter(&[copy, clobbered.clone(), store("r5", 0x654)]), Some(0x1654), "through a copy");
+        assert_eq!(setter(&[store("r1", 0x658)]), None, "another field");
+        assert_eq!(setter(&[clobbered, store("r1", 0x654)]), None, "not the argument");
+        assert_eq!(setter(&[call, store("r1", 0x654)]), None, "after a call");
+        assert_eq!(setter_field(&[add, store("r1", 0x654), load, compare]), None, "before it compares");
+    }
+}

@@ -265,6 +265,7 @@ struct wake_handler {
     void *vtable;
     int (*handle)(struct wake_handler *, void *);
     void *globals;
+    u32 token;
 };
 static int light_display(struct wake_handler *handler, void *event) {
     (void)event;
@@ -272,22 +273,26 @@ static int light_display(struct wake_handler *handler, void *event) {
     native_delete(handler);
     return 5; /* nlUIResultLightDisplay: use the client's normal wake timer. */
 }
-static void wake_display(void *globals) {
+/* Has nlclient's UI thread call `handle`; whether it was queued. */
+static int queue_handler(void *globals, u32 token, int (*handle)(struct wake_handler *, void *)) {
     void *client = native_activity_client(globals);
-    if (!client || PTR(client, 0x70) != globals) return;
+    if (!client || PTR(client, 0x70) != globals) return 0;
     struct wake_handler *handler = native_new(sizeof(*handler));
-    if (!handler) return;
+    if (!handler) return 0;
     void *event = native_new(0x10);
-    if (!event) { native_delete(handler); return; }
+    if (!event) { native_delete(handler); return 0; }
     handler->vtable = &handler->handle;
-    handler->handle = light_display;
+    handler->handle = handle;
     handler->globals = globals;
+    handler->token = token;
     native_activity_ctor(event);
     native_activity_init(event, 0x40000005, 0);
     /* nlClient inherits nlEventQueue. Its main thread dispatches the handler
      * and applies the returned UI result before releasing the event. */
     native_enqueue(client, event, handler);
+    return 1;
 }
+static void wake_display(void *globals) { queue_handler(globals, 0, light_display); }
 static void downlink_activity(void *bucket) {
     const char *taken = "/var/run/unfr0zen/display.taken";
     if (rename_setting("/var/run/unfr0zen/display.request", taken)) return;
@@ -411,8 +416,20 @@ static int exists(const char *path) {
     native_close(fd);
     return 1;
 }
+/* The globals' heat link heating (1: OpenTherm) and boiler supply limit, and
+ * the limit's setter. Without them (OT_SUPPLY 0) the worker never runs. */
+extern const u8 layout_OT_SUPPLY __attribute__((visibility("hidden")));
+extern const u8 layout_OT_HEAT_OFFSET __attribute__((visibility("hidden")));
+extern const u8 layout_OT_SUPPLY_OFFSET __attribute__((visibility("hidden")));
+#define ot_heat(globals) WORD(globals, LAYOUT(OT_HEAT_OFFSET))
+#define ot_supply(globals) WORD(globals, LAYOUT(OT_SUPPLY_OFFSET))
+extern void native_ot_supply_set(void *, u32);
+#define RUN "/var/run/unfr0zen/"
+#define RESULT_HANDLED 1
+#include "opentherm_worker.h"
 static void *keeper(void *globals) {
     int last_beat = -1;
+    u32 last_read = 0;
     unsigned int still = 0;
     for (unsigned int ticks = 1;; ticks++) {
         native_usleep(100000);
@@ -427,6 +444,7 @@ static void *keeper(void *globals) {
             still = 0;
         }
         if (wake || (ticks % 20 == 0 && screen_owned() && !exists(SCREEN_REST))) wake_display(globals);
+        if (ticks % 20 == 0 && LAYOUT(OT_SUPPLY)) supply_poll(globals, &last_read);
     }
     return 0;
 }

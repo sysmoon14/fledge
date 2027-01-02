@@ -35,6 +35,10 @@
 //!                                      state, ends, block, today, busy, ...;
 //!                                      retained), and focus/event what just
 //!                                      happened to it (focus_done, ...)
+//!   <prefix>/<serial>/set/opentherm_live_supply_limit
+//!                                      the most the Nest may ask the boiler's
+//!                                      flow to be, whole °C; ignored when
+//!                                      retained (opentherm/live.rs)
 //!   <prefix>/<serial>/set/<command>    Home Assistant's commands; for the
 //!                                      home screen cards ui, art/<entity>,
 //!                                      screen_on (ON/OFF, retained),
@@ -648,7 +652,7 @@ impl Bridge {
     /// What the connection has left to do before the unit sleeps (wake.rs).
     pub fn broker(&self) -> crate::wake::Broker {
         self.mqtt.get().map_or_else(Default::default, |c| crate::wake::Broker {
-            waiting: c.holds_awake(), quiet: c.quiet(), queued: c.queued(),
+            waiting: c.holds_awake() || self.opentherm.writing(), quiet: c.quiet(), queued: c.queued(),
         })
     }
 
@@ -723,7 +727,9 @@ impl Bridge {
     /// The boiler says something new: its entities, if it has any more now,
     /// and what they show. The rest of the state stands.
     fn boiler_changed(&self) {
-        let more = self.boiler.lock().unwrap().as_ref().is_none_or(|last| last.seen != self.opentherm.snapshot().seen);
+        let now = self.opentherm.snapshot();
+        let more = self.boiler.lock().unwrap().as_ref()
+            .is_none_or(|last| (&last.seen, last.supply_range) != (&now.seen, now.supply_range));
         if more {
             self.publish_state();
         } else {
@@ -1410,6 +1416,34 @@ impl Bridge {
             }
             add(if binary { "binary_sensor" } else { "sensor" }, &format!("opentherm_{}", metric.key), metric.name, extra);
         }
+        // The one thing of the boiler's to set, where nlclient can be asked
+        // to (opentherm/live.rs): shown as nlclient confirms it.
+        let Some((low, high)) = snapshot.supply_range else { return };
+        add("number", "opentherm_live_supply_limit", "Maximum supply temperature", fields!{
+            "device" => boiler.clone(),
+            "state_topic" => state.clone(),
+            "value_template" => "{{ value_json.live_supply_limit }}",
+            "command_topic" => format!("{}/set/opentherm_live_supply_limit", self.base),
+            "availability_topic" => Value::Null,
+            "availability" => serde_json::json!([
+                {"topic": format!("{}/availability", self.base)},
+                {"topic": state.clone(), "value_template": "{{ 'offline' if value_json.live_supply_limit is none else 'online' }}"},
+            ]),
+            "availability_mode" => "all",
+            "min" => low,
+            "max" => high,
+            "step" => 1,
+            "mode" => "box",
+            "unit_of_measurement" => "°C",
+            "device_class" => "temperature",
+            "entity_category" => "config",
+        });
+        add("sensor", "opentherm_supply_write_status", "Supply limit write status", fields!{
+            "device" => boiler,
+            "state_topic" => state,
+            "value_template" => "{{ value_json.supply_write_status }}",
+            "entity_category" => "diagnostic",
+        });
     }
 }
 
@@ -1417,7 +1451,12 @@ impl mqtt::Handler for Bridge {
     fn connected(&self) {
         Bridge::connected(self);
     }
-    fn message(&self, topic: &str, payload: &[u8]) {
+    fn message(&self, topic: &str, payload: &[u8], retained: bool) {
+        // The broker replays a retained command on every connection: an old
+        // one must not move the boiler's limit again.
+        if retained && topic.ends_with("/set/opentherm_live_supply_limit") {
+            return logf!("mqtt: {topic}: retained, ignored: publish it unretained");
+        }
         Bridge::message(self, topic, payload);
     }
 }
@@ -1792,7 +1831,7 @@ pub mod tests {
         let hours = config("sensor/nestlocal_s/opentherm_burner_hours");
         assert_eq!((&hours["state_class"], &hours["availability_topic"]),
                    (&json!("total_increasing"), &json!("nestlocal/S/availability")), "a counter stands while stale");
-        assert!(configs.iter().filter(|(t, _)| t.contains("/opentherm_")).all(|(_, c)| !c.contains("command_topic")), "read only");
+        assert!(configs.iter().filter(|(t, _)| t.contains("/opentherm_")).all(|(_, c)| !c.contains("command_topic")), "nlclient can't be asked: readings only");
 
         let later = now + chrono::Duration::seconds(5);
         b.opentherm.line(&format!("{} RemoteModulatingBoilerInfo false 0\n", later.format("%Y-%m-%dT%H:%M:%S")));
@@ -1800,6 +1839,35 @@ pub mod tests {
         assert!(!b.opentherm.snapshot().online, "the Heat Link away: its measurements aren't current");
         b.announce(&dev, &sh);
         assert_eq!(b.announced.lock().unwrap().clone().unwrap(), configs, "its entities stay");
+    }
+
+    #[test]
+    fn the_boilers_supply_limit_is_a_number_once_nlclient_can_set_it() {
+        use crate::eventlog::Reader;
+        let b = test_bridge();
+        let now = chrono::Utc::now();
+        for line in [r#"%RemoteModulatingBoilerInfo {"fields":[{"name":"OpenThermCapable","type":"boolean"}]}"#,
+                     "RemoteModulatingBoilerInfo true"] {
+            b.opentherm.line(&format!("{} {line}\n", now.format("%Y-%m-%dT%H:%M:%S")));
+        }
+        b.opentherm.tick(now.timestamp());
+        b.opentherm.show_limit(Some(65), (40, 80));
+        let config = |b: &Bridge| {
+            b.announce(&Fields::new(), &Fields::new());
+            let configs = b.announced.lock().unwrap().clone().unwrap();
+            serde_json::from_str::<Value>(&configs["homeassistant/number/nestlocal_s/opentherm_live_supply_limit/config"]).unwrap()
+        };
+        let number = config(&b);
+        assert_eq!(number["unique_id"], "nestlocal_s_opentherm_live_supply_limit", "as unfr0zen has it");
+        assert_eq!((&number["min"], &number["max"], &number["step"]), (&json!(40), &json!(80), &json!(1)));
+        assert_eq!(number["command_topic"], "nestlocal/S/set/opentherm_live_supply_limit");
+        assert_eq!(number["state_topic"], "nestlocal/S/opentherm/state");
+        assert_eq!(number["device"]["identifiers"], json!(["boiler_nestlocal_s"]));
+        b.opentherm.show_limit(None, (40, 80));
+        assert_eq!(config(&b), number, "the worker away: the entity stays, unavailable by its state");
+        for arg in ["60.5", "hot", "60"] {
+            assert!(b.opentherm.set_supply_limit(arg).is_err(), "{arg}: no worker here, and never a fraction");
+        }
     }
 
     #[test]
